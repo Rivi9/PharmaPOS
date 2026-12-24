@@ -29,8 +29,15 @@ export interface NumberInputProps extends Omit<
 }
 
 function caretToEnd(el: HTMLInputElement): void {
+  const { selectionStart, selectionEnd } = el
   // After the browser has placed the caret from the tap.
   requestAnimationFrame(() => {
+    // Text selected since the tap (Ctrl+A) is about to be replaced. Dropping the
+    // selection made the new digits join the old ones: 10 retyped as 3 gave 103.
+    const selected = el.selectionStart !== el.selectionEnd
+    if (selected && (el.selectionStart !== selectionStart || el.selectionEnd !== selectionEnd)) {
+      return
+    }
     const end = el.value.length
     try {
       el.setSelectionRange(end, end)

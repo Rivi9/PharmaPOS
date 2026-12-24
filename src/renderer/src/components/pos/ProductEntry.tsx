@@ -43,6 +43,9 @@ function warnIfExpiring(product: Product): void {
   toast.warning(`${product.name} expires ${when}`, { description })
 }
 
+/** Scanners add or drop leading zeros: one barcode reads as UPC-A or as EAN-13. */
+const bareCode = (code: string | null | undefined): string => (code ?? '').replace(/^0+/, '')
+
 export function ProductEntry({
   ref,
   inputRef,
@@ -95,6 +98,10 @@ export function ProductEntry({
    * Enter without choosing a row: a scanner, or a typed code. Exact barcode is
    * the fast path; otherwise the ranked search decides — one hit (or an exact
    * SKU/barcode at rank 0) goes straight in, several open the full search list.
+   *
+   * A scan is only ever an exact code. The search also matches part of a barcode,
+   * SKU or name, so a code missing from the catalogue, or read half, used to put
+   * whichever medicine happened to contain it into the cart.
    */
   const lookUp = async (typed: string, scanned: boolean): Promise<void> => {
     // The cashier may be typing the next name already; only clear this text.
@@ -106,10 +113,13 @@ export function ProductEntry({
         if (!addToCart(exact)) playErrorBeep()
         return
       }
-      const matches: (Product & { search_rank?: number })[] = await window.electron.searchProducts(
-        typed,
+      const found: (Product & { search_rank?: number })[] = await window.electron.searchProducts(
+        (scanned && bareCode(typed)) || typed,
         SUGGESTION_LIMIT
       )
+      const matches = scanned
+        ? found.filter((p) => p.search_rank === 0 || bareCode(p.barcode) === bareCode(typed))
+        : found
       clearTyped()
       if (matches.length === 0) {
         toast.error(`Nothing matches "${typed}"`)

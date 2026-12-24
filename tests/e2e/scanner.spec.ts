@@ -473,6 +473,38 @@ test.describe('the till by hand', () => {
     await expect(scanBox()).toHaveValue('')
   })
 
+  test('a code that is only part of a product’s barcode, SKU or name is not that product', async () => {
+    // Panadol's barcode read without its last digits, and a word from its name.
+    for (const partial of [PANADOL.code.slice(0, 9), 'PANADOL']) {
+      await scanBarcode(page, partial)
+      await expect(page.getByText(`Nothing matches "${partial}"`)).toBeVisible()
+    }
+    await expectCart([])
+    // Typed by a person, the same text still finds it.
+    await scanBox().click()
+    await typeByHand('panadol')
+    await page.keyboard.press('Enter')
+    await expectCart([[PANADOL.name, 1]])
+  })
+
+  test('a scanner that adds or drops a leading zero still finds the product', async () => {
+    await scanBarcode(page, `0${PANADOL.code}`)
+    await expectCart([[PANADOL.name, 1]])
+  })
+
+  test('selecting a quantity and typing over it replaces it', async () => {
+    await scanBarcode(page, PANADOL.code)
+    await quantityBox(PANADOL.name).fill('10')
+    await page.keyboard.press('Enter')
+    await expectCart([[PANADOL.name, 10]])
+    // fill() selects the text and types over it in the frame the box gets focus.
+    for (const quantity of [3, 10, 4]) {
+      await quantityBox(PANADOL.name).fill(String(quantity))
+      await quantityBox(PANADOL.name).blur()
+      await expectCart([[PANADOL.name, quantity]])
+    }
+  })
+
   test('a quantity typed at 120 ms a key is applied whole, on Enter', async () => {
     await addLine(PANADOL)
     await quantityBox(PANADOL.name).click()
