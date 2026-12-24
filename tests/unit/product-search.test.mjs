@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/explicit-function-return-type -- plain .mjs, no annotations */
 // Unit test for the till's product search ranking.
 //
 // Run with:  npm run test:search
