@@ -3,9 +3,10 @@ import { getDb } from '../db/index'
 import { getDatabase, generateId } from './database'
 import { categories, suppliers, stockBatches, products, inventoryAdjustments } from '../db/schema'
 import type { Category, Supplier, StockBatch } from '../db/schema'
-import { round2 } from '../../shared/money'
+import { containsPattern } from '../../shared/like'
 import { localDateString } from '../../shared/dates'
 import { productSearchSql } from '../../shared/product-search'
+import { assertExpiryDate, assertMoney, assertName, assertQuantity } from './inventory-validation'
 
 // =====================
 // PRODUCTS
@@ -69,71 +70,6 @@ export function listProducts(): any[] {
   return productList
 }
 
-/**
- * Money and quantity validation, in the main process.
- *
- * H14: nothing validated on this side and the schema has no CHECK constraints,
- * so a negative price or negative stock was storable through a direct IPC call —
- * and a negative unit price makes every total, VAT figure and shift
- * reconciliation downstream of it wrong.
- */
-function assertMoney(label: string, value: unknown, { required = true } = {}): number | null {
-  if (value === undefined || value === null || value === '') {
-    if (required) throw new Error(`${label} is required`)
-    return null
-  }
-  const amount = Number(value)
-  if (!Number.isFinite(amount)) throw new Error(`${label} must be a number`)
-  if (amount < 0) throw new Error(`${label} cannot be negative`)
-  // Beyond this the REAL column starts losing cents, and it is far past any real
-  // pharmacy price — so it is a typo, not a transaction.
-  if (amount > 100_000_000) throw new Error(`${label} is implausibly large`)
-  return round2(amount)
-}
-
-function assertQuantity(label: string, value: unknown): number {
-  const qty = Number(value)
-  if (!Number.isFinite(qty)) throw new Error(`${label} must be a number`)
-  if (qty < 0) throw new Error(`${label} cannot be negative`)
-  if (!Number.isInteger(qty)) throw new Error(`${label} must be a whole number`)
-  if (qty > 1_000_000) throw new Error(`${label} is implausibly large`)
-  return qty
-}
-
-/**
- * H12: expiry was never validated anywhere. A typo of `2025` for `2035` silently
- * makes a full batch unsellable (FEFO excludes expired stock); `20265` sorts as a
- * far-future date and defeats every expiry alert the pharmacy relies on.
- *
- * An expiry already in the past is allowed on purpose — stock does expire while
- * it is on the shelf, and the operator has to be able to record what is really
- * there. What is rejected is a date that cannot be true.
- */
-function assertExpiryDate(value: string | null | undefined): string | null {
-  if (value === undefined || value === null || value.trim() === '') return null
-  const text = value.trim()
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
-    throw new Error('Expiry date must be in YYYY-MM-DD form')
-  }
-  const parsed = new Date(text + 'T00:00:00')
-  if (Number.isNaN(parsed.getTime()) || !text.startsWith(String(parsed.getFullYear()))) {
-    throw new Error(`"${text}" is not a real date`)
-  }
-  const year = parsed.getFullYear()
-  const thisYear = new Date().getFullYear()
-  if (year < thisYear - 20) throw new Error('Expiry date is too far in the past to be real')
-  if (year > thisYear + 30) throw new Error('Expiry date is too far in the future to be real')
-  return text
-}
-
-/** Names are the operator's only handle on a row; a blank one is unusable. */
-function assertName(label: string, value: unknown): string {
-  const name = String(value ?? '').trim()
-  if (!name) throw new Error(`${label} is required`)
-  if (name.length > 200) throw new Error(`${label} is too long`)
-  return name
-}
-
 export interface PagedQuery {
   search?: string
   limit?: number
@@ -157,16 +93,6 @@ export interface Page<T> {
 
 /** Cap on one page, whatever the caller asks for. */
 const MAX_PAGE = 200
-
-/**
- * Strip LIKE wildcards. `%` in a search box would match everything and `_` any
- * character; neither is meaningful in a product name, SKU or barcode. Escaping
- * would need an ESCAPE clause, so they are removed.
- */
-function likeTerm(search: string | undefined): string | null {
-  const term = (search ?? '').replace(/[%_]/g, '').trim()
-  return term ? `%${term}%` : null
-}
 
 /**
  * One page of products, searched and counted in SQL.
@@ -232,18 +158,23 @@ export function listProductsPage(query: PagedQuery = {}): Page<Record<string, un
 /** One page of stock batches, searched and counted in SQL. Same reasoning as above. */
 export function listStockBatchesPage(query: PagedQuery = {}): Page<Record<string, unknown>> {
   const db = getDatabase()
-  const term = likeTerm(query.search)
+  const search = query.search?.trim()
+  const term = search ? containsPattern(search) : null
   const limit = Math.min(Math.max(1, query.limit ?? 50), MAX_PAGE)
   const offset = Math.max(0, query.offset ?? 0)
 
-  const where = ['p.is_active = 1']
+  // A discontinued product's remaining stock is still on the shelf, and expiry
+  // alerts point at it, so its batches are listed (and badged) like any other.
+  const where: string[] = []
   if (!query.includeSoldOut) where.push('sb.quantity > 0')
   const params: unknown[] = []
   if (term) {
-    where.push('(p.name LIKE ? OR p.sku LIKE ? OR sb.batch_number LIKE ?)')
+    where.push(
+      "(p.name LIKE ? ESCAPE '\\' OR p.sku LIKE ? ESCAPE '\\' OR sb.batch_number LIKE ? ESCAPE '\\')"
+    )
     params.push(term, term, term)
   }
-  const whereSql = `WHERE ${where.join(' AND ')}`
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
 
   const { total } = db
     .prepare(
@@ -259,6 +190,8 @@ export function listStockBatchesPage(query: PagedQuery = {}): Page<Record<string
       sb.*,
       p.name as product_name,
       p.sku,
+      p.is_active as product_is_active,
+      p.track_expiry,
       s.name as supplier_name
     FROM stock_batches sb
     JOIN products p ON sb.product_id = p.id
@@ -335,7 +268,42 @@ export function createProduct(data: ProductData): { id: string } {
   return { id }
 }
 
-export function updateProduct(id: string, data: Partial<ProductData>): void {
+export interface PriceFollow {
+  /** Batches that were at the old product price and now follow the new one. */
+  followed: { id: string; from: number }[]
+  /** Batches with stock that keep a price of their own after a price change. */
+  keptOwnPrice: number
+}
+
+/**
+ * A batch with no selling price of its own follows the product price. One that
+ * merely repeats the old product price (every imported batch used to) would pin
+ * the till to it, so it is blanked; a deliberately different price stays.
+ */
+function followProductPrice(productId: string, oldPrice: number, newPrice: number): PriceFollow {
+  const db = getDatabase()
+  const followed = db
+    .prepare(
+      `SELECT id, selling_price AS "from" FROM stock_batches
+       WHERE product_id = ? AND selling_price IS NOT NULL
+         AND ROUND(selling_price, 2) = ROUND(?, 2)`
+    )
+    .all(productId, oldPrice) as PriceFollow['followed']
+  const blank = db.prepare('UPDATE stock_batches SET selling_price = NULL WHERE id = ?')
+  for (const batch of followed) blank.run(batch.id)
+
+  const { kept } = db
+    .prepare(
+      `SELECT COUNT(*) AS kept FROM stock_batches
+       WHERE product_id = ? AND quantity > 0 AND selling_price IS NOT NULL
+         AND ROUND(selling_price, 2) <> ROUND(?, 2)`
+    )
+    .get(productId, newPrice) as { kept: number }
+
+  return { followed, keptOwnPrice: kept }
+}
+
+export function updateProduct(id: string, data: Partial<ProductData>): PriceFollow {
   const db = getDatabase()
   const now = new Date().toISOString()
 
@@ -401,39 +369,41 @@ export function updateProduct(id: string, data: Partial<ProductData>): void {
   values.push(now)
   values.push(id)
 
-  db.prepare(
-    `
+  let result: PriceFollow = { followed: [], keptOwnPrice: 0 }
+  db.transaction(() => {
+    const before = getProductRow(id) as { unit_price: number } | undefined
+    db.prepare(
+      `
     UPDATE products
     SET ${fields.join(', ')}
     WHERE id = ?
   `
-  ).run(...values)
+    ).run(...values)
+    const after = getProductRow(id) as { unit_price: number } | undefined
+    if (before && after && before.unit_price !== after.unit_price) {
+      result = followProductPrice(id, before.unit_price, after.unit_price)
+    }
+  })()
+  return result
 }
 
 /**
- * Every product's barcode and SKU — both UNIQUE, discontinued products
- * included — so the import can recognise rows that already exist instead of
- * hitting the constraint mid-transaction.
+ * What the Excel import needs to recognise rows that already exist, discontinued
+ * products included: barcode and SKU are UNIQUE, and a row with neither is
+ * matched on name, generic name and unit.
  */
 export function listProductCodes(): {
   id: string
   name: string
+  generic_name: string | null
+  unit: string | null
   barcode: string | null
   sku: string | null
   is_active: number
 }[] {
   return getDatabase()
-    .prepare(
-      `SELECT id, name, barcode, sku, is_active FROM products
-       WHERE barcode IS NOT NULL OR sku IS NOT NULL`
-    )
-    .all() as {
-    id: string
-    name: string
-    barcode: string | null
-    sku: string | null
-    is_active: number
-  }[]
+    .prepare('SELECT id, name, generic_name, unit, barcode, sku, is_active FROM products')
+    .all() as ReturnType<typeof listProductCodes>
 }
 
 /** Bring a soft-deleted product back. Delete is a flag flip, so nothing is lost. */
@@ -782,6 +752,15 @@ export function getStockBatchById(id: string): StockBatch | undefined {
   return drizzleDb.select().from(stockBatches).where(eq(stockBatches.id, id)).get()
 }
 
+const EXPIRY_REQUIRED = 'This product tracks expiry — enter the expiry date printed on the pack'
+
+function tracksExpiry(productId: string): boolean {
+  const row = getDatabase()
+    .prepare('SELECT track_expiry FROM products WHERE id = ?')
+    .get(productId) as { track_expiry: number | null } | undefined
+  return !!row && row.track_expiry !== 0
+}
+
 export function createStockBatch(data: StockBatchData): { id: string } {
   const drizzleDb = getDb()
   const id = crypto.randomUUID()
@@ -794,6 +773,7 @@ export function createStockBatch(data: StockBatchData): { id: string } {
   const costPrice = assertBatchCost(data.cost_price)
   const sellingPrice = assertMoney('Selling price', data.selling_price, { required: false })
   const expiryDate = assertExpiryDate(data.expiry_date)
+  if (!expiryDate && tracksExpiry(data.product_id)) throw new Error(EXPIRY_REQUIRED)
 
   getDatabase().transaction(() => {
     drizzleDb
@@ -870,6 +850,12 @@ export function updateStockBatch(id: string, data: Partial<StockBatchData>): voi
     values.push(assertMoney('Selling price', data.selling_price, { required: false }))
   }
   if (data.expiry_date !== undefined) {
+    // Removing a date is the same hole as receiving without one. A batch that
+    // never had one stays editable.
+    const current = getStockBatchById(id)
+    if (!assertExpiryDate(data.expiry_date) && current?.expiryDate) {
+      if (tracksExpiry(current.productId)) throw new Error(EXPIRY_REQUIRED)
+    }
     fields.push('expiry_date = ?')
     // NULL, never '': an empty string sorts below every date comparison, which
     // silently suppressed every expiry warning for that batch (H8).
