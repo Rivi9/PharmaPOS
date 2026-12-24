@@ -17,6 +17,11 @@ import { registerAuditHandlers } from './audit-handlers'
 import { registerCustomerHandlers } from './customer-handlers'
 import { computeShiftExpectedCash } from '../services/sales'
 import { getUserById, assertPasswordStrength } from '../services/users/user-management'
+import {
+  ATTEMPTS_BEFORE_LOCK,
+  clearLoginLock,
+  countLoginAttempt
+} from '../services/users/login-throttle'
 import { setupFlagExists } from '../services/setup/first-run'
 import { round2 } from '../../shared/money'
 
@@ -97,18 +102,6 @@ export function registerIpcHandlers(): void {
   })
 
   /**
-   * Escalating lockout. A 4-digit PIN is only 10,000 candidates, so without a
-   * throttle the entire space could be walked from the login screen — and
-   * because failures were never audited, it would leave no trace at all.
-   */
-  const lockoutFor = (attempts: number): number => {
-    if (attempts >= 8) return 15 * 60_000
-    if (attempts >= 5) return 2 * 60_000
-    if (attempts >= 3) return 30_000
-    return 0
-  }
-
-  /**
    * The answer to a login attempt against a locked account. `lockedUntil` (ISO)
    * is what the login screen counts down from: the message alone was built once
    * from the remaining seconds, so "Try again in 27 seconds" sat frozen on the
@@ -139,39 +132,9 @@ export function registerIpcHandlers(): void {
       return { success: false, error: 'User not found' }
     }
 
-    if (user.locked_until) {
-      const until = new Date(user.locked_until).getTime()
-      if (Number.isFinite(until) && until > Date.now()) {
-        return lockedOut(user.locked_until)
-      }
-    }
-
-    const onSuccess = (): void => {
-      db.prepare('UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?').run(
-        user.id
-      )
-    }
-
-    /** Records the failure; returns the new lock expiry when this attempt set one. */
-    const onFailure = (method: 'pin' | 'password'): string | null => {
-      const attempts = (user.failed_attempts ?? 0) + 1
-      const lockMs = lockoutFor(attempts)
-      const lockedUntil = lockMs > 0 ? new Date(Date.now() + lockMs).toISOString() : null
-      db.prepare('UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?').run(
-        attempts,
-        lockedUntil,
-        user.id
-      )
-      logAudit({
-        userId: user.id,
-        userName: user.full_name,
-        action: lockedUntil ? 'USER_LOCKED_OUT' : 'USER_LOGIN_FAILED',
-        entityType: 'user',
-        entityId: user.id,
-        details: { method, attempts, locked_until: lockedUntil }
-      })
-      return lockedUntil
-    }
+    // Counted before the compare, not after it — see countLoginAttempt.
+    const attempt = countLoginAttempt(user.id)
+    if (!attempt.allowed) return lockedOut(attempt.lockedUntil)
 
     // PIN is always bcrypt-compared. The old fallback branch did a plain `===`
     // against the stored column when it did not look like a hash — non
@@ -193,7 +156,7 @@ export function registerIpcHandlers(): void {
           entityId: user.id,
           details: activeShift ? { opening_cash: activeShift.opening_cash } : undefined
         })
-        onSuccess()
+        clearLoginLock(user.id)
         setSession(event, {
           id: user.id,
           username: user.username,
@@ -222,7 +185,7 @@ export function registerIpcHandlers(): void {
           entityId: user.id,
           details: activeShift ? { opening_cash: activeShift.opening_cash } : undefined
         })
-        onSuccess()
+        clearLoginLock(user.id)
         setSession(event, {
           id: user.id,
           username: user.username,
@@ -233,12 +196,21 @@ export function registerIpcHandlers(): void {
       }
     }
 
+    const { attempts, lockedUntil } = attempt
+    logAudit({
+      userId: user.id,
+      userName: user.full_name,
+      action: lockedUntil ? 'USER_LOCKED_OUT' : 'USER_LOGIN_FAILED',
+      entityType: 'user',
+      entityId: user.id,
+      details: { method: pin ? 'pin' : 'password', attempts, locked_until: lockedUntil }
+    })
+
     // The attempt that trips the lock says so straight away. Answering it with
     // a plain "Invalid credentials" left the cashier keying a fourth PIN only
     // to learn then that the account had been locked all along.
-    const lockedUntil = onFailure(pin ? 'pin' : 'password')
     if (lockedUntil) return lockedOut(lockedUntil)
-    const remaining = Math.max(0, 3 - ((user.failed_attempts ?? 0) + 1))
+    const remaining = ATTEMPTS_BEFORE_LOCK - attempts
     return {
       success: false,
       error:
