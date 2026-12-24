@@ -174,7 +174,7 @@ export function KPICards({ metrics, isLoading, history = [] }: KPICardsProps): R
         icon={DollarSign}
         value={formatCurrency(sales, sym)}
         valueClassName={sales < 0 ? 'text-destructive' : undefined}
-        footnote={`excl. VAT, after refunds · ${txCount} transactions`}
+        footnote={`excl. VAT, after refunds · ${txCount} ${txCount === 1 ? 'sale' : 'sales'}`}
         current={sales}
         baseline={baseline?.sales}
       />

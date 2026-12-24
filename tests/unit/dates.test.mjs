@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/explicit-function-return-type -- plain .mjs, no annotations */
 // Unit test for the local-date helpers.
 //
 // Run with:  npm run test:dates
