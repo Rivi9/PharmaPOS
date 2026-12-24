@@ -94,7 +94,8 @@ export function SalesTrendChart({ data, isLoading }: SalesTrendChartProps): Reac
                 tickLine={false}
                 axisLine={false}
                 tickMargin={10}
-                minTickGap={16}
+                // Every day is labelled; a narrow till used to skip every other one.
+                interval={0}
                 tick={{ fontSize: 13 }}
                 // Seven days never span more than a new year; the tooltip has it.
                 tickFormatter={(day: string) => day.replace(/ \d{4}$/, '')}

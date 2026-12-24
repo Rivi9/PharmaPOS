@@ -565,6 +565,22 @@ test.describe('the till by hand', () => {
     }
   })
 
+  test('a slow screen does not leave the old digit in a retyped quantity', async () => {
+    await addLine(PANADOL)
+    // A busy till: the next frame comes long after the keys do.
+    await page.evaluate(() => {
+      const nextFrame = window.requestAnimationFrame.bind(window)
+      window.requestAnimationFrame = (run) =>
+        window.setTimeout(() => nextFrame(run), 400) as unknown as number
+    })
+    // The finger lands in front of the digit.
+    await quantityBox(PANADOL.name).click({ position: { x: 4, y: 20 } })
+    await page.keyboard.press('Backspace')
+    await typeByHand('12', 60)
+    await page.keyboard.press('Enter')
+    await expectCart([[PANADOL.name, 12]])
+  })
+
   test('a quantity typed at 120 ms a key is applied whole, on Enter', async () => {
     await addLine(PANADOL)
     await quantityBox(PANADOL.name).click()
