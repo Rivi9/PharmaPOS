@@ -22,6 +22,13 @@ function takeSnapshot(el: Element | null): FieldSnapshot | null {
   }
 }
 
+/** Characters that arrived just before a scan, and may be the start of its code. */
+export interface TypedBeforeScan {
+  text: string
+  /** Take them out of the field they went into. */
+  undo: () => void
+}
+
 /** Set a field's text the way typing does, so React sees the change. */
 function writeField(field: TextField, value: string, start: number, end: number): void {
   if (!field.isConnected || field.value === value) return
@@ -51,10 +58,13 @@ function writeField(field: TextField, value: string, start: number, end: number)
  * the field is put back as soon as the fourth arrives. Holding every key back
  * instead would delay all typing on the till to protect it from scans.
  *
+ * A pause inside the first keys leaves them in the field as typing. They come with
+ * the scan as `typed`, for the till to undo once it knows they belong to the code.
+ *
  * Mount it only on the till: other screens scan straight into their own fields.
  */
 export function useBarcodeScanner(
-  onScan: (code: string) => void,
+  onScan: (code: string, typed: TypedBeforeScan | null) => void,
   scanBox: React.RefObject<HTMLInputElement | null>
 ): void {
   const onScanRef = useRef(onScan)
@@ -65,12 +75,14 @@ export function useBarcodeScanner(
   useEffect(() => {
     const detector = new ScanDetector()
     let before: FieldSnapshot | null = null
+    /** The same, before the keys that came just ahead of this run. */
+    let beforeTyped: FieldSnapshot | null = null
     /** Text taken out of a run that has not ended in Enter yet. */
     let taken = ''
     let idleTimer: ReturnType<typeof setTimeout> | undefined
 
-    const undo = (): void => {
-      if (before) writeField(before.field, before.value, before.start, before.end)
+    const restore = (snapshot: FieldSnapshot | null): void => {
+      if (snapshot) writeField(snapshot.field, snapshot.value, snapshot.start, snapshot.end)
     }
 
     /**
@@ -101,7 +113,10 @@ export function useBarcodeScanner(
 
       if (verdict.kind === 'start' || verdict.kind === 'pass') {
         giveBack()
-        if (verdict.kind === 'start') before = takeSnapshot(document.activeElement)
+        if (verdict.kind === 'start') {
+          before = takeSnapshot(document.activeElement)
+          if (!verdict.joined || beforeTyped?.field !== before?.field) beforeTyped = before
+        }
         // A code with an early space would press a focused button.
         else if (event.key === ' ' && plain && !isTextField(document.activeElement)) {
           event.preventDefault()
@@ -113,14 +128,18 @@ export function useBarcodeScanner(
       // Listeners on window in this same phase (CashNumpad) still get it.
       event.stopPropagation()
       clearTimeout(idleTimer)
-      undo()
+      restore(before)
       if (verdict.kind === 'capture') {
         taken = detector.text
         idleTimer = setTimeout(giveBack, SCAN_IDLE_MS)
       } else {
+        const typedInto = beforeTyped
         taken = ''
-        before = null
-        onScanRef.current(verdict.code)
+        before = beforeTyped = null
+        onScanRef.current(
+          verdict.code,
+          verdict.previous ? { text: verdict.previous, undo: () => restore(typedInto) } : null
+        )
       }
     }
 
