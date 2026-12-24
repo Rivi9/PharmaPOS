@@ -9,7 +9,10 @@ import type { StockBatch } from '@renderer/stores/inventoryStore'
 import { daysUntil } from '../../../../shared/dates'
 import { InventoryDataTable } from './data-table'
 
-const columnHelper = createColumnHelper<StockBatch>()
+/** A batch row as the list query returns it, with its product's flags. */
+export type ListedBatch = StockBatch & { product_is_active?: number; track_expiry?: number }
+
+const columnHelper = createColumnHelper<ListedBatch>()
 
 interface StockBatchesTableProps {
   batches: StockBatch[]
@@ -45,7 +48,12 @@ export function StockBatchesTable({
         meta: { className: 'whitespace-normal' },
         cell: (info) => (
           <div>
-            <div className="font-medium">{info.getValue()}</div>
+            <div className="flex items-center gap-2 font-medium">
+              {info.getValue()}
+              {info.row.original.product_is_active === 0 && (
+                <Badge variant="secondary">Discontinued</Badge>
+              )}
+            </div>
             {info.row.original.sku && (
               <div className="text-sm text-muted-foreground">{info.row.original.sku}</div>
             )}
@@ -63,7 +71,7 @@ export function StockBatchesTable({
           info.getValue() > 0 ? (
             info.getValue()
           ) : (
-            // Only listed with "Show sold out" on. Kept for its cost and its
+            // Only listed with "Show empty batches" on. Kept for its cost and its
             // history (the recall trail), so it must not read as live stock.
             <span className="inline-flex items-center gap-2">
               <Badge variant="secondary">Sold out</Badge>

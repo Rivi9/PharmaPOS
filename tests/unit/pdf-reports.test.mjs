@@ -196,6 +196,7 @@ function commonChecks(label, report, { title, period, minPages = 1 }) {
 const days = Array.from({ length: 31 }, (_, i) => ({
   date: `2026-10-${String((i % 31) + 1).padStart(2, '0')}`,
   sales: 1000 + i * 37.5,
+  refunds: i === 4 ? 1180 : 0,
   profit: i === 4 ? -120.5 : 200 + i,
   transactions: 10 + i
 }))
@@ -203,6 +204,9 @@ const sales = {
   start_date: '2026-09-20',
   end_date: '2026-10-20',
   total_sales: 1234567.89,
+  total_gross_sales: 1456790.11,
+  total_vat: 222222.22,
+  total_refunded: 1180,
   total_profit: 234567.12,
   total_cost: 1000000.77,
   total_transactions: 4321,
@@ -246,13 +250,61 @@ check(
 // "Total Sales" here used to mean gross while the dashboard's meant net.
 for (const label of [
   'Net Sales (ex VAT)',
+  'VAT',
+  'Refunds Paid (incl. VAT)',
+  'Refunds Paid',
   'Avg. Sale (net)',
   'Net Revenue',
   'Amount (incl. VAT)'
 ]) {
   check(`sales: labelled "${label}"`, has(salesPdf.raw, textOp(label)), true)
 }
+check('sales: days as the app shows them', has(salesPdf.raw, textOp('1 Oct 2026')), true)
 check('sales: no ambiguous "Total Sales"', has(salesPdf.raw, textOp('Total Sales')), false)
+
+// December, with nothing but the refund of a November sale: every figure below zero.
+console.log('\nSales report, only refunds')
+const refundsOnly = inspect(
+  buildSalesPdf(
+    {
+      ...sales,
+      start_date: '2026-12-01',
+      end_date: '2026-12-31',
+      total_sales: -1000,
+      total_gross_sales: -1180,
+      total_vat: -180,
+      total_refunded: 1180,
+      total_profit: -200,
+      total_cost: -800,
+      total_transactions: 0,
+      total_items_sold: -10,
+      avg_transaction: -0,
+      daily_breakdown: [
+        { date: '2026-12-05', sales: -1000, refunds: 1180, profit: -200, transactions: 0 }
+      ],
+      top_products: [{ product_name: 'Amoxil', quantity: -10, revenue: -1000, profit: -200 }],
+      payment_methods: [{ method: 'cash', count: 0, amount: -1180 }]
+    },
+    'Test Pharmacy',
+    'Rs.'
+  ),
+  'sales-report-refunds-only.pdf'
+)
+for (const [what, text] of [
+  ['refunds paid', 'Rs. 1,180.00'],
+  ['VAT', 'Rs. -180.00'],
+  ['net sales', 'Rs. -1,000.00'],
+  ['payment method', 'Rs. -1,180.00'],
+  ['the day', '5 Dec 2026'],
+  ['no minus on zero', 'Rs. 0.00']
+]) {
+  check(`refunds only: ${what}`, has(refundsOnly.raw, textOp(text)), true)
+}
+check(
+  'refunds only: says how refunds are dated',
+  refundsOnly.raw.includes('Refunds count on the day they were paid'),
+  true
+)
 
 console.log('\nSales report, empty period')
 const emptySales = inspect(
@@ -291,6 +343,7 @@ const inventory = {
   ],
   by_product: Array.from({ length: 80 }, (_, i) => ({
     product_name: `Amoxicillin 250mg Capsules ${i + 1}`,
+    discontinued: i === 3,
     quantity: 20 + i,
     cost_per_unit: 12.5,
     unit_price: 18,
@@ -322,6 +375,13 @@ check(
   'inventory: sellable-stock note kept (H28)',
   invPdf.raw.includes('Figures cover sellable stock only'),
   true
+)
+
+check(
+  'inventory: the one discontinued product is marked',
+  // Not textOp: the name wraps in its column.
+  invPdf.raw.split('discontinued\\)').length - 1,
+  1
 )
 
 const invNoExpired = inspect(
@@ -376,6 +436,38 @@ check(
   true
 )
 check('p&l: profit in success', usesColour(plPdf.raw, PDF_COLORS.success, 'rg'), true)
+
+check('p&l: months by name', has(plPdf.raw, textOp('Aug 2026')), true)
+
+console.log('\nProfit & loss, only refunds')
+const plRefunds = inspect(
+  buildProfitLossPdf(
+    {
+      start_date: '2026-12-01',
+      end_date: '2026-12-31',
+      total_revenue: -1000,
+      total_cost: -800,
+      gross_profit: -200,
+      gross_margin_percent: 0,
+      by_category: [
+        {
+          category_name: 'Antibiotics',
+          revenue: -1000,
+          cost: -800,
+          profit: -200,
+          margin_percent: 0
+        }
+      ],
+      by_month: [{ month: '2026-12', revenue: -1000, cost: -800, profit: -200 }]
+    },
+    'Test Pharmacy',
+    'Rs.'
+  ),
+  'profit-loss-refunds-only.pdf'
+)
+check('refunds only: negative revenue', has(plRefunds.raw, textOp('Rs. -1,000.00')), true)
+check('refunds only: no margin to state', has(plRefunds.raw, textOp('n/a')), true)
+check('refunds only: not a 0.0% margin', has(plRefunds.raw, textOp('0.0%')), false)
 
 fs.rmSync(work, { recursive: true, force: true })
 

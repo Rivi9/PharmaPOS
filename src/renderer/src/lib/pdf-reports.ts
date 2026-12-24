@@ -1,5 +1,5 @@
 import type { jsPDF } from 'jspdf'
-import { localDateString } from '../../../shared/dates'
+import { formatDisplayDate, localDateString } from '../../../shared/dates'
 import {
   drawCallout,
   drawKpiGrid,
@@ -8,10 +8,9 @@ import {
   drawSectionTitle,
   ensureSpace,
   finishReport,
-  formatMoney as fmt,
+  formatMoney,
   formatPercent as pct,
   formatPeriod,
-  formatReportDate,
   signTone,
   startReport,
   type ReportMeta
@@ -20,6 +19,18 @@ import {
 // The Analytics → Reports PDFs. Layout and colours come from ./pdf-theme so the
 // three reports share one design; the figures are exactly what the backend
 // report channels return.
+//
+// Any of them can be negative: a refund counts on the day it was paid, so a day or
+// a month that paid back more than it took is below zero.
+
+/** `|| 0` turns -0, which prints as "-0.00", into 0. */
+const fmt = (amount: number, sym: string): string => formatMoney(amount || 0, sym)
+
+/** A margin is a share of revenue; with none, or less than none, there isn't one. */
+const margin = (percent: number, revenue: number): string => (revenue > 0 ? pct(percent) : 'n/a')
+
+/** `2026-12` → `Dec 2026`. */
+const formatMonth = (month: string): string => formatDisplayDate(`${month}-01`).replace(/^1 /, '')
 
 // ── Local types mirroring the backend report shapes ───────────────────────────
 
@@ -28,16 +39,24 @@ export interface SalesReportData {
   end_date: string
   /** Net: excluding VAT, after discounts and refunds — the dashboard's and the P&L's basis. */
   total_sales: number
-  /** VAT included, after refunds. */
-  total_gross_sales?: number
-  total_vat?: number
-  total_refunded?: number
+  /** VAT included, less the refunds paid in the period. */
+  total_gross_sales: number
+  /** VAT in the sales less the VAT in the refunds. */
+  total_vat: number
+  /** Refunds paid in the period, VAT included. A positive amount. */
+  total_refunded: number
   total_profit: number
   total_cost: number
   total_transactions: number
   total_items_sold: number
   avg_transaction: number
-  daily_breakdown: { date: string; sales: number; profit: number; transactions: number }[]
+  daily_breakdown: {
+    date: string
+    sales: number
+    refunds: number
+    profit: number
+    transactions: number
+  }[]
   top_products: { product_name: string; quantity: number; revenue: number; profit: number }[]
   payment_methods: { method: string; count: number; amount: number }[]
 }
@@ -58,6 +77,7 @@ export interface InventoryValuationData {
   }[]
   by_product: {
     product_name: string
+    discontinued: boolean
     quantity: number
     cost_per_unit: number
     unit_price: number
@@ -99,14 +119,34 @@ export function buildSalesPdf(data: SalesReportData, businessName: string, sym: 
     doc,
     [
       // Net of VAT, discounts and refunds — the dashboard's and the P&L's basis.
-      { label: 'Net Sales (ex VAT)', value: fmt(data.total_sales, sym) },
+      {
+        label: 'Net Sales (ex VAT)',
+        value: fmt(data.total_sales, sym),
+        valueTone: signTone(data.total_sales)
+      },
+      {
+        label: 'VAT',
+        value: fmt(data.total_vat, sym),
+        tone: 'neutral',
+        valueTone: signTone(data.total_vat)
+      },
+      {
+        label: 'Gross Sales (incl. VAT)',
+        value: fmt(data.total_gross_sales, sym),
+        valueTone: signTone(data.total_gross_sales)
+      },
+      {
+        label: 'Refunds Paid (incl. VAT)',
+        value: fmt(data.total_refunded, sym),
+        tone: data.total_refunded > 0 ? 'warning' : 'neutral'
+      },
+      { label: 'Total Cost', value: fmt(data.total_cost, sym), tone: 'neutral' },
       {
         label: 'Total Profit',
         value: fmt(data.total_profit, sym),
         tone: data.total_profit < 0 ? 'destructive' : 'success',
         valueTone: signTone(data.total_profit)
       },
-      { label: 'Total Cost', value: fmt(data.total_cost, sym), tone: 'neutral' },
       { label: 'Transactions', value: String(data.total_transactions), tone: 'info' },
       { label: 'Items Sold', value: String(data.total_items_sold), tone: 'info' },
       { label: 'Avg. Sale (net)', value: fmt(data.avg_transaction, sym) }
@@ -115,17 +155,35 @@ export function buildSalesPdf(data: SalesReportData, businessName: string, sym: 
     3
   )
 
+  if (data.total_refunded > 0) {
+    y = drawCallout(
+      doc,
+      {
+        tone: 'info',
+        lines: [
+          'Refunds count on the day they were paid, whenever the sale was. They are already taken ' +
+            'off the sales, VAT, cost, profit and items shown here.'
+        ]
+      },
+      y - 2
+    )
+  }
+
   y = drawSectionTitle(doc, 'Daily Sales Breakdown', y)
   y = drawReportTable(doc, {
     startY: y,
-    head: ['Date', 'Net Sales', 'Profit', 'Transactions'],
+    head: ['Date', 'Net Sales', 'Refunds Paid', 'Profit', 'Transactions'],
     body: data.daily_breakdown.map((r) => [
-      r.date,
+      formatDisplayDate(r.date),
       fmt(r.sales, sym),
+      fmt(r.refunds, sym),
       fmt(r.profit, sym),
       String(r.transactions)
     ]),
-    cellTone: (i, col) => (col === 2 ? signTone(data.daily_breakdown[i].profit) : undefined),
+    cellTone: (i, col) => {
+      const day = data.daily_breakdown[i]
+      return col === 1 ? signTone(day.sales) : col === 3 ? signTone(day.profit) : undefined
+    },
     emptyText: 'No sales in this period'
   })
 
@@ -140,7 +198,14 @@ export function buildSalesPdf(data: SalesReportData, businessName: string, sym: 
       fmt(r.revenue, sym),
       fmt(r.profit, sym)
     ]),
-    cellTone: (i, col) => (col === 3 ? signTone(data.top_products[i].profit) : undefined),
+    cellTone: (i, col) => {
+      const product = data.top_products[i]
+      return col === 2
+        ? signTone(product.revenue)
+        : col === 3
+          ? signTone(product.profit)
+          : undefined
+    },
     emptyText: 'No products sold in this period'
   })
 
@@ -154,6 +219,7 @@ export function buildSalesPdf(data: SalesReportData, businessName: string, sym: 
       String(r.count),
       fmt(r.amount, sym)
     ]),
+    cellTone: (i, col) => (col === 2 ? signTone(data.payment_methods[i].amount) : undefined),
     emptyText: 'No payments in this period'
   })
 
@@ -170,7 +236,7 @@ export function buildInventoryPdf(
   const meta: ReportMeta = {
     businessName,
     title: 'Inventory Valuation Report',
-    period: `As of ${formatReportDate(localDateString())}`
+    period: `As of ${formatDisplayDate(localDateString())}`
   }
   const report = startReport(meta)
   const doc = report.doc
@@ -181,14 +247,14 @@ export function buildInventoryPdf(
     [
       { label: 'Total Stock Value', value: fmt(data.total_value, sym) },
       { label: 'Total Cost Value', value: fmt(data.total_cost, sym), tone: 'neutral' },
-      { label: 'Active Products', value: String(data.total_items), tone: 'info' }
+      { label: 'Products in Stock', value: String(data.total_items), tone: 'info' }
     ],
     y,
     3
   )
 
   // Potential margin
-  const margin =
+  const potentialMargin =
     data.total_value > 0 ? ((data.total_value - data.total_cost) / data.total_value) * 100 : 0
   // Sellable stock only. The figures above used to include expired batches and
   // batches already sold to zero, valued at the product's current price rather
@@ -199,8 +265,12 @@ export function buildInventoryPdf(
     {
       tone: 'info',
       lines: [
-        `Potential Gross Margin: ${pct(margin)}  ·  Potential Profit: ${fmt(data.total_value - data.total_cost, sym)}`,
-        'Figures cover sellable stock only: quantity remaining, not past its expiry, priced per batch.'
+        `Potential Gross Margin: ${pct(potentialMargin)}  ·  Potential Profit: ${fmt(data.total_value - data.total_cost, sym)}`,
+        'Figures cover sellable stock only: quantity remaining, not past its expiry, priced per batch.',
+        // Only when there are some: most shops will never see this line.
+        ...(data.by_product.some((p) => p.discontinued)
+          ? ['Discontinued products count until their stock is gone, and are marked.']
+          : [])
       ]
     },
     y - 2
@@ -241,7 +311,7 @@ export function buildInventoryPdf(
     startY: y,
     head: ['Product', 'Qty', 'Cost/Unit', 'Sell Price', 'Total Cost', 'Total Value'],
     body: data.by_product.map((r) => [
-      r.product_name,
+      r.discontinued ? `${r.product_name} (discontinued)` : r.product_name,
       String(r.quantity),
       fmt(r.cost_per_unit, sym),
       fmt(r.unit_price, sym),
@@ -272,7 +342,11 @@ export function buildProfitLossPdf(data: ProfitLossData, businessName: string, s
   y = drawKpiGrid(
     doc,
     [
-      { label: 'Net Revenue (ex VAT)', value: fmt(data.total_revenue, sym) },
+      {
+        label: 'Net Revenue (ex VAT)',
+        value: fmt(data.total_revenue, sym),
+        valueTone: signTone(data.total_revenue)
+      },
       { label: 'Total Cost', value: fmt(data.total_cost, sym), tone: 'neutral' },
       {
         label: 'Gross Profit',
@@ -282,7 +356,7 @@ export function buildProfitLossPdf(data: ProfitLossData, businessName: string, s
       },
       {
         label: 'Gross Margin',
-        value: pct(data.gross_margin_percent),
+        value: margin(data.gross_margin_percent, data.total_revenue),
         tone: loss ? 'destructive' : 'success',
         valueTone: signTone(data.gross_margin_percent)
       }
@@ -291,19 +365,20 @@ export function buildProfitLossPdf(data: ProfitLossData, businessName: string, s
     4
   )
 
-  // Profit indicator bar
-  const profitRatio =
-    data.total_revenue > 0 ? Math.min(data.gross_profit / data.total_revenue, 1) : 0
-  y = drawMeter(
-    doc,
-    {
-      label: 'Gross profit as a share of revenue',
-      value: pct(profitRatio * 100),
-      ratio: profitRatio,
-      tone: loss ? 'destructive' : 'success'
-    },
-    y - 2
-  )
+  // Profit indicator bar, when there is revenue for the profit to be a share of.
+  if (data.total_revenue > 0) {
+    const profitRatio = Math.min(data.gross_profit / data.total_revenue, 1)
+    y = drawMeter(
+      doc,
+      {
+        label: 'Gross profit as a share of revenue',
+        value: pct(profitRatio * 100),
+        ratio: profitRatio,
+        tone: loss ? 'destructive' : 'success'
+      },
+      y - 2
+    )
+  }
 
   y = drawSectionTitle(doc, 'Profit by Category', y)
   y = drawReportTable(doc, {
@@ -314,9 +389,16 @@ export function buildProfitLossPdf(data: ProfitLossData, businessName: string, s
       fmt(r.revenue, sym),
       fmt(r.cost, sym),
       fmt(r.profit, sym),
-      pct(r.margin_percent)
+      margin(r.margin_percent, r.revenue)
     ]),
-    cellTone: (i, col) => (col >= 3 ? signTone(data.by_category[i].profit) : undefined),
+    cellTone: (i, col) => {
+      const category = data.by_category[i]
+      return col === 1
+        ? signTone(category.revenue)
+        : col >= 3
+          ? signTone(category.profit)
+          : undefined
+    },
     emptyText: 'No sales in this period'
   })
 
@@ -327,12 +409,15 @@ export function buildProfitLossPdf(data: ProfitLossData, businessName: string, s
       startY: y,
       head: ['Month', 'Net Revenue', 'Cost', 'Gross Profit'],
       body: data.by_month.map((r) => [
-        r.month,
+        formatMonth(r.month),
         fmt(r.revenue, sym),
         fmt(r.cost, sym),
         fmt(r.profit, sym)
       ]),
-      cellTone: (i, col) => (col === 3 ? signTone(data.by_month[i].profit) : undefined),
+      cellTone: (i, col) => {
+        const month = data.by_month[i]
+        return col === 1 ? signTone(month.revenue) : col === 3 ? signTone(month.profit) : undefined
+      },
       foot: [
         'TOTAL',
         fmt(data.total_revenue, sym),

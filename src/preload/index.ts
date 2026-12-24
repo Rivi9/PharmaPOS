@@ -269,7 +269,12 @@ const electronAPI = {
 
   // Customers
   customers: {
-    list: (search?: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_LIST, search),
+    list: (search?: string, includeRemoved?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_LIST, search, includeRemoved),
+    removedByPhone: (phone: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_REMOVED_BY_PHONE, phone),
+    restore: (userId: string, id: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_RESTORE, { userId, id }),
     get: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_GET, id),
     getByPhone: (phone: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_GET_BY_PHONE, phone),
     checkoutLookup: (phone: string) =>

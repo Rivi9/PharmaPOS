@@ -14,6 +14,7 @@ import { Field, FieldLabel } from '@renderer/components/ui/field'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Boxes, Download, Receipt, Scale } from 'lucide-react'
 import { toast } from 'sonner'
+import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { cn } from '@renderer/lib/utils'
 import { useAuthStore } from '@renderer/stores/authStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
@@ -31,10 +32,11 @@ import {
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
+// Today is one of the days, so "last 7" starts 6 days ago.
 const PRESETS: { label: string; range: () => [string, string] }[] = [
   { label: 'Today', range: () => [localDateString(), localDateString()] },
-  { label: 'Last 7 days', range: () => [localDateOffset(-7), localDateString()] },
-  { label: 'Last 30 days', range: () => [localDateOffset(-30), localDateString()] },
+  { label: 'Last 7 days', range: () => [localDateOffset(-6), localDateString()] },
+  { label: 'Last 30 days', range: () => [localDateOffset(-29), localDateString()] },
   {
     label: 'This month',
     range: () => {
@@ -61,7 +63,7 @@ export function ReportsPanel(): React.JSX.Element {
   const businessName = settings.business_name || 'PharmaPOS'
   const sym = settings.currency_symbol || 'Rs.'
 
-  const [startDate, setStartDate] = useState(localDateOffset(-30))
+  const [startDate, setStartDate] = useState(localDateOffset(-29))
   const [endDate, setEndDate] = useState(localDateString())
   const [loadingReport, setLoadingReport] = useState<'sales' | 'inventory' | 'pl' | null>(null)
 
@@ -78,7 +80,7 @@ export function ReportsPanel(): React.JSX.Element {
       doc.save(filename)
       toast.success('Report generated', { description: filename })
     } catch (err) {
-      toast.error((err as Error)?.message || 'Failed to generate report')
+      toast.error(ipcErrorMessage(err, 'Failed to generate report'))
     } finally {
       setLoadingReport(null)
     }
@@ -97,7 +99,7 @@ export function ReportsPanel(): React.JSX.Element {
       'inventory',
       () => window.electron.analytics.reports.generateInventoryValuation(userId),
       (d) => buildInventoryPdf(d as InventoryValuationData, businessName, sym),
-      `inventory-valuation-${new Date().toISOString().split('T')[0]}.pdf`
+      `inventory-valuation-${localDateString()}.pdf`
     )
 
   const generateProfitLossReport = (): Promise<void> =>

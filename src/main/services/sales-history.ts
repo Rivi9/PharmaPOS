@@ -1,6 +1,6 @@
 import { round2 } from '../../shared/money'
 import { normalisePhone } from '../../shared/customers'
-import { refundLineAmounts, saleLineAmounts } from './analytics/ledger'
+import { assignRefund, refundedItems, refundLineAmounts, saleLineAmounts } from './analytics/ledger'
 import {
   SALE_LIST_STATUSES,
   type RefundQuote,
@@ -128,11 +128,17 @@ export function listSalesPage(
  * refunded instead — a refund is paid from today's drawer and leaves the
  * original day as it was. A sale with refunds against it has already put part
  * of itself back; voiding it too would do that twice.
+ *
+ * And only while the shift it was rung up in is still open. The void lowers
+ * THAT shift's expected cash; once it is closed its drawer has been counted, and
+ * the money handed back leaves the drawer open now, which was told nothing and
+ * came up short by it.
  */
 export function voidBlockReason(sale: {
   status: string
   refundCount: number
   sameDay: boolean
+  shiftOpen: boolean
 }): string | null {
   if (sale.status === 'voided') return 'This sale has already been voided'
   if (sale.status === 'refunded') return 'This sale has been refunded in full'
@@ -141,6 +147,7 @@ export function voidBlockReason(sale: {
     return 'This sale has refunds against it — refund the remaining items instead'
   }
   if (!sale.sameDay) return 'Only today’s sales can be voided — refund it instead'
+  if (!sale.shiftOpen) return 'This sale’s shift is closed — refund it instead'
   return null
 }
 
@@ -148,17 +155,26 @@ export function voidBlockReason(sale: {
 export function voidCheck(
   db: SqlHandle,
   saleId: string
-): { status: string; refundCount: number; sameDay: boolean } | null {
+): { status: string; refundCount: number; sameDay: boolean; shiftOpen: boolean } | null {
   const row = db
     .prepare(
-      `SELECT status,
+      `SELECT s.status,
               (SELECT COUNT(*) FROM sale_refunds r WHERE r.sale_id = s.id) AS refund_count,
-              date(created_at, 'localtime') = date('now', 'localtime') AS same_day
-       FROM sales s WHERE id = ?`
+              date(s.created_at, 'localtime') = date('now', 'localtime') AS same_day,
+              EXISTS (SELECT 1 FROM shifts sh
+                      WHERE sh.id = s.shift_id AND sh.status = 'active') AS shift_open
+       FROM sales s WHERE s.id = ?`
     )
-    .get(saleId) as { status: string; refund_count: number; same_day: number } | undefined
+    .get(saleId) as
+    | { status: string; refund_count: number; same_day: number; shift_open: number }
+    | undefined
   return row
-    ? { status: row.status, refundCount: row.refund_count, sameDay: row.same_day === 1 }
+    ? {
+        status: row.status,
+        refundCount: row.refund_count,
+        sameDay: row.same_day === 1,
+        shiftOpen: row.shift_open === 1
+      }
     : null
 }
 
@@ -166,6 +182,7 @@ export function voidCheck(
 export interface SoldLine {
   id: string
   product_id: string
+  product_name: string | null
   batch_id: string | null
   quantity: number
   unit_price: number
@@ -178,7 +195,7 @@ export interface SoldLine {
 function soldLines(db: SqlHandle, saleId: string): SoldLine[] {
   return db
     .prepare(
-      `SELECT id, product_id, batch_id, quantity, unit_price, line_total,
+      `SELECT id, product_id, product_name, batch_id, quantity, unit_price, line_total,
               COALESCE(discount_amount, 0) AS discount_amount,
               COALESCE(tax_amount, 0) AS tax_amount,
               COALESCE(cost_price, 0) AS cost_price
@@ -187,29 +204,26 @@ function soldLines(db: SqlHandle, saleId: string): SoldLine[] {
     .all(saleId) as SoldLine[]
 }
 
-/** Units already refunded, per product (refund items are keyed by product). */
-function refundedByProduct(db: SqlHandle, saleId: string): Map<string, number> {
-  const rows = db.prepare('SELECT items FROM sale_refunds WHERE sale_id = ?').all(saleId) as Array<{
-    items: string
-  }>
+/** Units already refunded, per sale line (`sale_items.id`). */
+function refundedByLine(db: SqlHandle, saleId: string, sold: SoldLine[]): Map<string, number> {
+  const rows = db
+    .prepare('SELECT items FROM sale_refunds WHERE sale_id = ? ORDER BY created_at, rowid')
+    .all(saleId) as Array<{ items: string }>
   const refunded = new Map<string, number>()
-  for (const row of rows) {
-    try {
-      for (const i of JSON.parse(row.items) as Array<{ product_id: string; quantity: number }>) {
-        refunded.set(i.product_id, (refunded.get(i.product_id) ?? 0) + Number(i.quantity))
-      }
-    } catch {
-      /* a malformed historical row must not block a legitimate refund */
-    }
-  }
+  for (const row of rows) assignRefund(sold, refundedItems(row.items), refunded)
   return refunded
 }
 
 export interface RefundRequestLine {
+  /** The `sale_items` line. Without it, the first line of the product with units left. */
+  sale_item_id?: string
   product_id: string
   quantity: number
   product_name?: string
 }
+
+/** What a refund takes back from one sale line. */
+export type RefundLineQuote = RefundQuote['lines'][number] & { sale_item_id: string }
 
 /**
  * Validate and price a refund without writing anything.
@@ -217,13 +231,18 @@ export interface RefundRequestLine {
  * `createRefund` prices with this, and the Sales screen previews with it, so the
  * figure shown before the button is pressed is the figure booked. Priced from
  * the ORIGINAL sale lines (after their discount share), never from the caller.
- * Refund items match the first line of their product, as they always have.
+ * Matched by sale line: a product sold on two lines can be refunded from each.
  */
 export function quoteRefund(
   db: SqlHandle,
   saleId: string,
   items: RefundRequestLine[]
-): RefundQuote & { sold: SoldLine[]; alreadyRefunded: Map<string, number> } {
+): Omit<RefundQuote, 'lines'> & {
+  lines: RefundLineQuote[]
+  sold: SoldLine[]
+  /** Units refunded before this, by `sale_items.id`. */
+  alreadyRefunded: Map<string, number>
+} {
   const sale = db
     .prepare(
       `SELECT status, total, payment_method, cash_received, change_given FROM sales WHERE id = ?`
@@ -241,34 +260,47 @@ export function quoteRefund(
   if (sale.status === 'voided') throw new Error('Cannot refund a voided sale')
 
   const sold = soldLines(db, saleId)
-  const alreadyRefunded = refundedByProduct(db, saleId)
+  const alreadyRefunded = refundedByLine(db, saleId, sold)
 
   // Validate against the original sale. The caller's items were previously
   // trusted verbatim, so a sale could be refunded repeatedly and for more
   // than was ever bought.
   let amount = 0
   let tax = 0
-  const lines: RefundQuote['lines'] = []
+  const lines: RefundLineQuote[] = []
+  // Counted across this request too, so the same line listed twice cannot
+  // together exceed what was sold.
   const counted = new Map(alreadyRefunded)
+  const remainingOn = (line: SoldLine): number => line.quantity - (counted.get(line.id) ?? 0)
   for (const item of items) {
-    const soldLine = sold.find((s) => s.product_id === item.product_id)
-    const name = item.product_name || 'That item'
+    const candidates = item.sale_item_id
+      ? sold.filter((s) => s.id === item.sale_item_id)
+      : sold.filter((s) => s.product_id === item.product_id)
+    const soldLine = candidates.find((s) => remainingOn(s) > 0) ?? candidates[0]
+    const name = soldLine?.product_name || item.product_name || 'That item'
     if (!soldLine) throw new Error(`${name} was not part of this sale`)
     const quantity = Number(item.quantity)
     if (!Number.isInteger(quantity) || quantity <= 0) {
       throw new Error('Refund quantity must be a whole number greater than zero')
     }
-    // Counted across this request too, so the same product listed twice
-    // cannot together exceed what was sold.
-    const remaining = soldLine.quantity - (counted.get(item.product_id) ?? 0)
+    const remaining = Math.max(remainingOn(soldLine), 0)
     if (quantity > remaining) {
       throw new Error(`Cannot refund ${quantity} of ${name} — only ${remaining} remain refundable`)
     }
-    counted.set(item.product_id, (counted.get(item.product_id) ?? 0) + quantity)
-    const back = refundLineAmounts(soldLine, quantity)
+    // Priced on top of the units refunded before, so the refunds of a line add up
+    // to the line, VAT included.
+    const before = counted.get(soldLine.id) ?? 0
+    counted.set(soldLine.id, before + quantity)
+    const back = refundLineAmounts(soldLine, quantity, before)
     amount = round2(amount + back.gross)
     tax = round2(tax + back.tax)
-    lines.push({ product_id: item.product_id, quantity, gross: back.gross, tax: back.tax })
+    lines.push({
+      sale_item_id: soldLine.id,
+      product_id: soldLine.product_id,
+      quantity,
+      gross: back.gross,
+      tax: back.tax
+    })
   }
 
   // The refund goes back the way the sale was paid: cash from the drawer, card
@@ -393,15 +425,10 @@ export function getSaleDetail(db: SqlHandle, saleId: string): SaleDetail | null 
     }
   })
 
-  // Refunds match the FIRST line of their product (createRefund's rule), so the
-  // refunded and refundable counts are given against that line.
-  const refunded = refundedByProduct(db, saleId)
-  const seen = new Set<string>()
+  const refunded = refundedByLine(db, saleId, soldLines(db, saleId))
   const voided = row.status === 'voided'
   const detailItems: SaleDetail['items'] = items.map((i) => {
-    const first = !seen.has(i.product_id)
-    seen.add(i.product_id)
-    const back = first ? Math.min(refunded.get(i.product_id) ?? 0, i.quantity) : 0
+    const back = Math.min(refunded.get(i.id) ?? 0, i.quantity)
     return {
       id: i.id,
       product_id: i.product_id,
@@ -413,7 +440,7 @@ export function getSaleDetail(db: SqlHandle, saleId: string): SaleDetail | null 
       paid: saleLineAmounts(i).gross,
       tax_amount: round2(i.tax_amount),
       refunded_quantity: back,
-      refundable_quantity: voided || !first ? 0 : Math.max(i.quantity - back, 0)
+      refundable_quantity: voided ? 0 : i.quantity - back
     }
   })
 

@@ -8,29 +8,35 @@ import { saleLedger, type LedgerEntry } from './ledger'
  * product_sales_daily rollup built from the same ledger — except where a field
  * says `gross` (VAT included: what the customer paid) and `payment_methods`,
  * which are amounts tendered.
+ *
+ * "After refunds" means the refunds PAID in the period, whenever their sale was,
+ * so a period that paid back more than it took has negative totals.
  */
 export interface SalesReportData {
   start_date: string
   end_date: string
   /** Net sales: excluding VAT, after discounts and refunds. */
   total_sales: number
-  /** What the customers paid, VAT included, after refunds. */
+  /** What the customers paid less what was paid back, VAT included. */
   total_gross_sales: number
-  /** VAT contained in the sales, after refunds. */
+  /** VAT contained in the sales less the VAT contained in the refunds. */
   total_vat: number
-  /** Refunded against sales in the period, VAT included. */
+  /** Refunds paid in the period, VAT included. A positive amount. */
   total_refunded: number
   total_profit: number
   total_cost: number
+  /** Sales rung up in the period. A refund is not a transaction. */
   total_transactions: number
   /** Units sold less units refunded. */
   total_items_sold: number
-  /** Net sales per transaction. */
+  /** What those sales were worth each, net of VAT, refunds left out. */
   avg_transaction: number
   daily_breakdown: Array<{
     date: string
     /** Net, like total_sales. */
     sales: number
+    /** Paid back that day, VAT included, like total_refunded. */
+    refunds: number
     profit: number
     transactions: number
   }>
@@ -43,8 +49,9 @@ export interface SalesReportData {
   }>
   payment_methods: Array<{
     method: string
+    /** Sales paid this way. */
     count: number
-    /** Tendered, VAT included, after refunds. */
+    /** Tendered, VAT included, less the refunds paid back the same way. */
     amount: number
   }>
 }
@@ -68,6 +75,8 @@ export interface InventoryValuationData {
   }>
   by_product: Array<{
     product_name: string
+    /** No longer sold, but still on the shelf. */
+    discontinued: boolean
     quantity: number
     cost_per_unit: number
     unit_price: number
@@ -105,8 +114,8 @@ export interface ProfitLossData {
  * the header total of every 'completed' sale, and a partly refunded sale stays
  * 'completed' — so its refunds never left the report — while the summary was
  * labelled gross, the profit net and the top products gross: three bases on one
- * page, and none of them the P&L's. Dates are local (`date(created_at,
- * 'localtime')`), matching the local dates the Reports panel sends.
+ * page, and none of them the P&L's. Dates are local, matching the local dates the
+ * Reports panel sends; a refund is on the date it was paid (./ledger.ts).
  */
 export function generateSalesReport(startDate: string, endDate: string): SalesReportData {
   const db = getDatabase()
@@ -124,34 +133,47 @@ export function generateSalesReport(startDate: string, endDate: string): SalesRe
 
   const total = zero()
   let refunded = 0
+  let soldNet = 0
   let itemsSold = 0
-  const byDay = new Map<string, Totals & { transactions: number }>()
+  const byDay = new Map<string, Totals & { transactions: number; refunds: number }>()
   const byProduct = new Map<string, Totals & { quantity: number }>()
-  const bySale = new Map<string, Totals>()
+  const methods = new Map<string, { count: number; amount: number }>()
 
   for (const sale of sales) {
-    const day = byDay.get(sale.date) ?? { ...zero(), transactions: 0 }
+    const day = byDay.get(sale.date) ?? { ...zero(), transactions: 0, refunds: 0 }
     day.transactions++
     byDay.set(sale.date, day)
+
+    const method = methods.get(sale.payment_method) ?? { count: 0, amount: 0 }
+    method.count++
+    methods.set(sale.payment_method, method)
   }
 
   for (const e of entries) {
     add(total, e)
-    if (e.kind === 'refund') refunded -= e.gross
     itemsSold += e.quantity
 
-    const day = byDay.get(e.date) ?? { ...zero(), transactions: 0 }
+    const day = byDay.get(e.date) ?? { ...zero(), transactions: 0, refunds: 0 }
     add(day, e)
     byDay.set(e.date, day)
+
+    if (e.kind === 'refund') {
+      refunded -= e.gross
+      day.refunds -= e.gross
+    } else {
+      soldNet += e.net
+    }
 
     const product = byProduct.get(e.product_id) ?? { ...zero(), quantity: 0 }
     add(product, e)
     product.quantity += e.quantity
     byProduct.set(e.product_id, product)
 
-    const sale = bySale.get(e.sale_id) ?? zero()
-    add(sale, e)
-    bySale.set(e.sale_id, sale)
+    // A refund goes back the way the sale was paid, so a period can hold a method
+    // with no sales and a negative amount.
+    const method = methods.get(e.payment_method) ?? { count: 0, amount: 0 }
+    method.amount += e.gross
+    methods.set(e.payment_method, method)
   }
 
   const names = new Map(
@@ -160,21 +182,12 @@ export function generateSalesReport(startDate: string, endDate: string): SalesRe
     )
   )
 
-  const methods = new Map<string, { count: number; amount: number }>()
-  for (const sale of sales) {
-    const m = methods.get(sale.payment_method) ?? { count: 0, amount: 0 }
-    m.count++
-    m.amount += bySale.get(sale.id)?.gross ?? 0
-    methods.set(sale.payment_method, m)
-  }
-
   const transactions = sales.length
-  const netSales = round2(total.net)
 
   return {
     start_date: startDate,
     end_date: endDate,
-    total_sales: netSales,
+    total_sales: round2(total.net),
     total_gross_sales: round2(total.gross),
     total_vat: round2(total.tax),
     total_refunded: round2(refunded),
@@ -182,12 +195,13 @@ export function generateSalesReport(startDate: string, endDate: string): SalesRe
     total_cost: round2(total.cost),
     total_transactions: transactions,
     total_items_sold: itemsSold,
-    avg_transaction: transactions > 0 ? round2(netSales / transactions) : 0,
+    avg_transaction: transactions > 0 ? round2(soldNet / transactions) : 0,
     daily_breakdown: [...byDay.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([date, d]) => ({
         date,
         sales: round2(d.net),
+        refunds: round2(d.refunds),
         profit: round2(d.profit),
         transactions: d.transactions
       })),
@@ -209,9 +223,6 @@ export function generateSalesReport(startDate: string, endDate: string): SalesRe
 }
 
 /**
- * Generate inventory valuation report (current stock value)
- */
-/**
  * What the stock on the shelves is worth.
  *
  * H28. The previous version counted **every** batch row — including expired
@@ -227,6 +238,10 @@ export function generateSalesReport(startDate: string, endDate: string): SalesRe
  * fallback for batches that carry no price of their own. Expired stock is
  * reported separately rather than dropped, because the operator has to be able
  * to see and write off what is sitting there.
+ *
+ * Discontinued products count for as long as a batch of them is left, and are
+ * marked: the shop still owns that stock. Leaving them out made its value vanish
+ * the moment a product was discontinued, while its expiry alerts carried on.
  */
 export function generateInventoryValuation(): InventoryValuationData {
   const db = getDatabase()
@@ -258,7 +273,6 @@ export function generateInventoryValuation(): InventoryValuationData {
       COALESCE(SUM(sb.quantity * ${UNIT_VALUE}), 0) as total_value
     FROM products p
     JOIN stock_batches sb ON p.id = sb.product_id AND ${SELLABLE}
-    WHERE p.is_active = 1
   `
     )
     .get() as { total_items: number; total_cost: number; total_value: number }
@@ -272,7 +286,6 @@ export function generateInventoryValuation(): InventoryValuationData {
       COALESCE(SUM(sb.quantity * ${UNIT_VALUE}), 0) as expired_value
     FROM products p
     JOIN stock_batches sb ON p.id = sb.product_id AND ${EXPIRED}
-    WHERE p.is_active = 1
   `
     )
     .get() as { expired_units: number; expired_cost: number; expired_value: number }
@@ -289,7 +302,6 @@ export function generateInventoryValuation(): InventoryValuationData {
     FROM products p
     LEFT JOIN categories c ON p.category_id = c.id
     JOIN stock_batches sb ON p.id = sb.product_id AND ${SELLABLE}
-    WHERE p.is_active = 1
     GROUP BY c.id, c.name
     ORDER BY total_value DESC
   `
@@ -304,6 +316,7 @@ export function generateInventoryValuation(): InventoryValuationData {
       `
     SELECT
       p.name as product_name,
+      p.is_active = 0 as discontinued,
       SUM(sb.quantity) as quantity,
       ROUND(SUM(sb.quantity * ${UNIT_COST}) / SUM(sb.quantity), 2) as cost_per_unit,
       ROUND(SUM(sb.quantity * ${UNIT_VALUE}) / SUM(sb.quantity), 2) as unit_price,
@@ -311,12 +324,13 @@ export function generateInventoryValuation(): InventoryValuationData {
       ROUND(SUM(sb.quantity * ${UNIT_VALUE}), 2) as total_value
     FROM products p
     JOIN stock_batches sb ON p.id = sb.product_id AND ${SELLABLE}
-    WHERE p.is_active = 1
     GROUP BY p.id
     ORDER BY total_value DESC
   `
     )
-    .all() as InventoryValuationData['by_product']
+    .all() as Array<
+    Omit<InventoryValuationData['by_product'][number], 'discontinued'> & { discontinued: number }
+  >
 
   return {
     total_value: round2(summary.total_value),
@@ -326,12 +340,17 @@ export function generateInventoryValuation(): InventoryValuationData {
     expired_cost: round2(expired.expired_cost),
     expired_units: expired.expired_units,
     by_category: byCategory,
-    by_product: byProduct
+    by_product: byProduct.map((p) => ({ ...p, discontinued: p.discontinued === 1 }))
   }
 }
 
 /**
  * Generate profit & loss report for date range
+ *
+ * Read from the rollup, so refunds come off the day they were paid: a month with
+ * nothing but refunds is a month of negative revenue. A margin is a share of
+ * revenue, so there is none to state when revenue is not positive; it is given as
+ * 0 and the PDF prints "n/a".
  */
 export function generateProfitLossReport(startDate: string, endDate: string): ProfitLossData {
   const db = getDatabase()
@@ -359,9 +378,9 @@ export function generateProfitLossReport(startDate: string, endDate: string): Pr
       `
     SELECT
       COALESCE(c.name, 'Uncategorized') as category_name,
-      SUM(psd.revenue) as revenue,
-      SUM(psd.cost) as cost,
-      SUM(psd.profit) as profit,
+      ROUND(SUM(psd.revenue), 2) as revenue,
+      ROUND(SUM(psd.cost), 2) as cost,
+      ROUND(SUM(psd.profit), 2) as profit,
       CASE
         WHEN SUM(psd.revenue) > 0 THEN (SUM(psd.profit) / SUM(psd.revenue)) * 100
         ELSE 0
@@ -382,9 +401,9 @@ export function generateProfitLossReport(startDate: string, endDate: string): Pr
       `
     SELECT
       strftime('%Y-%m', psd.date) as month,
-      SUM(psd.revenue) as revenue,
-      SUM(psd.cost) as cost,
-      SUM(psd.profit) as profit
+      ROUND(SUM(psd.revenue), 2) as revenue,
+      ROUND(SUM(psd.cost), 2) as cost,
+      ROUND(SUM(psd.profit), 2) as profit
     FROM product_sales_daily psd
     WHERE psd.date BETWEEN ? AND ?
     GROUP BY month
@@ -396,9 +415,9 @@ export function generateProfitLossReport(startDate: string, endDate: string): Pr
   return {
     start_date: startDate,
     end_date: endDate,
-    total_revenue: overall.total_revenue,
-    total_cost: overall.total_cost,
-    gross_profit: overall.gross_profit,
+    total_revenue: round2(overall.total_revenue),
+    total_cost: round2(overall.total_cost),
+    gross_profit: round2(overall.gross_profit),
     gross_margin_percent: grossMarginPercent,
     by_category: byCategory,
     by_month: byMonth

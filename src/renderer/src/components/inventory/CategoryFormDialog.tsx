@@ -59,7 +59,11 @@ export function CategoryFormDialog({
     resolver: zodResolver(categorySchema)
   })
 
+  const [submitError, setSubmitError] = useState('')
+
+  // Reset on every open, so abandoned values and the old error do not come back.
   useEffect(() => {
+    if (!open) return
     if (category) {
       reset({
         name: category.name,
@@ -69,9 +73,13 @@ export function CategoryFormDialog({
     } else {
       reset({ name: '', description: '', parent_id: 'none' })
     }
-  }, [category, reset])
+  }, [open, category, reset])
 
-  const [submitError, setSubmitError] = useState('')
+  // The error belongs to this opening of the form; the next one starts clean.
+  const close = (): void => {
+    setSubmitError('')
+    onClose()
+  }
 
   const handleFormSubmit = async (data: CategoryFormData): Promise<void> => {
     setSubmitError('')
@@ -97,8 +105,8 @@ export function CategoryFormDialog({
   const availableParents = categories.filter((cat) => cat.id !== category?.id)
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="sm:max-w-lg">
+    <Dialog open={open} onOpenChange={close}>
+      <DialogContent className="sm:max-w-lg" keepOpenOnOutsideClick>
         <DialogHeader className="pr-10">
           <DialogTitle className="text-xl font-semibold">
             {category ? 'Edit Category' : 'Add New Category'}
@@ -150,7 +158,7 @@ export function CategoryFormDialog({
           </FieldGroup>
 
           <DialogFooter>
-            <Button type="button" variant="outline" size="lg" onClick={onClose}>
+            <Button type="button" variant="outline" size="lg" onClick={close}>
               Cancel
             </Button>
             <Button type="submit" size="lg" className="min-w-44" disabled={isSubmitting}>

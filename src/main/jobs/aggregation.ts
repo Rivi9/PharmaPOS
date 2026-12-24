@@ -3,12 +3,20 @@ import { localDateString, localDateOffset } from '../../shared/dates'
 // Must be the implementation under services/analytics/ — the old services/analytics.ts
 // deleted the day's rows and then threw on non-existent columns, wiping analytics nightly.
 import { aggregateDailySales } from '../services/analytics/aggregation'
+import { rollupReady } from '../services/analytics/rollup-upgrade'
 
 /**
- * Initialize daily aggregation job
+ * Initialize daily aggregation job, and bring the rollup up to date if an update
+ * changed its rules.
  * Runs every day at 00:05 (5 minutes after midnight) to aggregate previous day's sales
  */
 export function initializeAggregationJob(): void {
+  // On the first start after the update that books refunds on the day they are
+  // paid, rebuild the rows older versions wrote. Runs in the background.
+  rollupReady().catch((error) => {
+    console.error('[Rollup] Could not rebuild the daily sales:', (error as Error).message)
+  })
+
   // Run daily at 00:05
   schedule.scheduleJob('5 0 * * *', () => {
     // product_sales_daily.date is the LOCAL calendar date (createSale keys it

@@ -46,6 +46,8 @@ export interface SearchComboboxProps<T> {
   trailing?: React.ReactNode
   size?: 'default' | 'lg'
   autoFocus?: boolean
+  /** Open the list when the box gets focus; off where focus is put back by code. */
+  openOnFocus?: boolean
   /** Select the text on focus so typing replaces a previous choice. */
   selectOnFocus?: boolean
   id?: string
@@ -71,6 +73,7 @@ export function SearchCombobox<T>({
   trailing,
   size = 'default',
   autoFocus,
+  openOnFocus = true,
   selectOnFocus,
   id,
   className,
@@ -177,7 +180,7 @@ export function SearchCombobox<T>({
                   setOpen(true)
                 }}
                 onFocus={(e) => {
-                  setOpen(true)
+                  if (openOnFocus) setOpen(true)
                   if (selectOnFocus) e.currentTarget.select()
                 }}
                 onClick={() => setOpen(true)}
