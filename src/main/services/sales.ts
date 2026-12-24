@@ -492,8 +492,9 @@ export function voidSale(saleId: string, userId: string, reason: string): void {
     // partly refunded sale stays 'completed', but its refunds have already paid
     // cash out, restocked units and reversed part of the rollup — voiding it as
     // well would do all three a second time for those units. And only today's
-    // sales: an older one belongs to a day already reported and a drawer
-    // already counted, so it is refunded from today's drawer instead.
+    // sales, from a shift that is still open: any other belongs to a day already
+    // reported or a drawer already counted, so it is refunded from the open
+    // drawer instead.
     const blocked = voidBlockReason(voidCheck(raw, saleId)!)
     if (blocked) throw new Error(blocked)
 
@@ -818,6 +819,8 @@ export function getTodaySalesTotal(shiftId: string): number {
 }
 
 interface RefundItemInput {
+  /** The sale line being returned; see RefundRequestLine. */
+  sale_item_id?: string
   product_id: string
   product_name: string
   quantity: number
@@ -882,7 +885,21 @@ export function createRefund(
         refundId,
         saleId,
         userId,
-        JSON.stringify(items),
+        // The lines as resolved and priced here, each naming its sale line, so
+        // later refunds and the detail view know which one these units left.
+        JSON.stringify(
+          quote.lines.map((l) => {
+            const soldLine = sold.find((s) => s.id === l.sale_item_id)!
+            return {
+              sale_item_id: l.sale_item_id,
+              product_id: l.product_id,
+              product_name: soldLine.product_name,
+              quantity: l.quantity,
+              unit_price: soldLine.unit_price,
+              line_total: l.gross
+            }
+          })
+        ),
         refundAmount,
         taxRefunded,
         cashRefunded,
@@ -896,8 +913,8 @@ export function createRefund(
     const saleDate = localDateString(new Date(sale.created_at))
 
     const returnedSoFar = new Map(alreadyRefunded)
-    for (const item of items) {
-      const soldLine = sold.find((s) => s.product_id === item.product_id)!
+    for (const item of quote.lines) {
+      const soldLine = sold.find((s) => s.id === item.sale_item_id)!
 
       if (restock) {
         // Back into the batches it came from, so expiry tracking stays truthful.
@@ -908,11 +925,11 @@ export function createRefund(
         // drew from (R2): see lineBatches.
         returnToBatches(
           lineBatches(soldLine.id, soldLine.batch_id, soldLine.quantity),
-          returnedSoFar.get(item.product_id) ?? 0,
+          returnedSoFar.get(soldLine.id) ?? 0,
           item.quantity
         )
       }
-      returnedSoFar.set(item.product_id, (returnedSoFar.get(item.product_id) ?? 0) + item.quantity)
+      returnedSoFar.set(soldLine.id, (returnedSoFar.get(soldLine.id) ?? 0) + item.quantity)
 
       // Reverse the daily rollup so reports stop counting refunded revenue.
       const back = refundLineAmounts(soldLine, item.quantity)
