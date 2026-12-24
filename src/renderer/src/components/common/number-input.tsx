@@ -29,8 +29,17 @@ export interface NumberInputProps extends Omit<
 }
 
 function caretToEnd(el: HTMLInputElement): void {
+  const end = el.value.length
+  try {
+    el.setSelectionRange(end, end)
+  } catch {
+    // Not focusable any more (unmounted between frames).
+  }
+}
+
+/** For focus, which comes before the browser places the caret from the tap. */
+function caretToEndNextFrame(el: HTMLInputElement): void {
   const { selectionStart, selectionEnd } = el
-  // After the browser has placed the caret from the tap.
   requestAnimationFrame(() => {
     // Text selected since the tap (Ctrl+A) is about to be replaced. Dropping the
     // selection made the new digits join the old ones: 10 retyped as 3 gave 103.
@@ -38,12 +47,7 @@ function caretToEnd(el: HTMLInputElement): void {
     if (selected && (el.selectionStart !== selectionStart || el.selectionEnd !== selectionEnd)) {
       return
     }
-    const end = el.value.length
-    try {
-      el.setSelectionRange(end, end)
-    } catch {
-      // Not focusable any more (unmounted between frames).
-    }
+    caretToEnd(el)
   })
 }
 
@@ -56,7 +60,7 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
       allowNegative = false,
       className,
       onFocus,
-      onPointerUp,
+      onClick,
       ...props
     },
     ref
@@ -78,12 +82,15 @@ export const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
           if (pattern.test(next)) onValueChange(next)
         }}
         onFocus={(e) => {
-          caretToEnd(e.currentTarget)
+          caretToEndNextFrame(e.currentTarget)
           onFocus?.(e)
         }}
-        onPointerUp={(e) => {
+        // The last event of a tap, with the caret already placed. Waiting for the
+        // next frame here let a quick Backspace on a slow till land before the
+        // digits and delete nothing: 1 retyped as 12 became 112.
+        onClick={(e) => {
           caretToEnd(e.currentTarget)
-          onPointerUp?.(e)
+          onClick?.(e)
         }}
         className={cn('tabular-nums', className)}
         {...props}
