@@ -17,8 +17,10 @@ import { Field, FieldError, FieldLabel } from '@renderer/components/ui/field'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { QuantityStepper } from '@renderer/components/common/number-input'
 import { formatCurrency } from '@renderer/lib/calculations'
+import { cn } from '@renderer/lib/utils'
 import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
+import { useShiftStore } from '@renderer/stores/shiftStore'
 import type { RefundPreview, SaleDetail } from '../../../../shared/sales-history'
 
 interface RefundDialogProps {
@@ -48,8 +50,14 @@ export function RefundDialog({
   const lines = useMemo(() => detail.items.filter((i) => i.refundable_quantity > 0), [detail])
   const [quantities, setQuantities] = useState<Record<string, number>>({})
   const [reason, setReason] = useState('')
-  const [restock, setRestock] = useState(true)
-  const [preview, setPreview] = useState<RefundPreview | null>(null)
+  // Off: returned medicine usually cannot be sold again, and putting it back
+  // must be a decision, not something left switched on.
+  const [restock, setRestock] = useState(false)
+  /** The last quote, and the quantities it was for. */
+  const [quote, setQuote] = useState<{ key: string; preview: RefundPreview } | null>(null)
+  /** What the open drawer should hold; null until known. */
+  const [drawerCash, setDrawerCash] = useState<number | null>(null)
+  const shiftId = useShiftStore((s) => s.currentShift?.id)
   const [previewError, setPreviewError] = useState('')
   const [submitError, setSubmitError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -58,21 +66,42 @@ export function RefundDialog({
     if (!open) return
     setQuantities({})
     setReason('')
-    setRestock(true)
+    setRestock(false)
+    setQuote(null)
+    setPreviewError('')
     setSubmitError('')
   }, [open])
+
+  // Only to warn with, so a failure to read it is not an error on screen.
+  useEffect(() => {
+    if (!open || !shiftId) return
+    let cancelled = false
+    setDrawerCash(null)
+    window.electron.shifts
+      .computeExpectedCash(shiftId)
+      .then((cash: unknown) => {
+        if (!cancelled && typeof cash === 'number') setDrawerCash(cash)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [open, shiftId])
 
   const chosen = useMemo(
     () =>
       lines
         .filter((l) => (quantities[l.id] ?? 0) > 0)
         .map((l) => ({
+          // By sale line: one product can be on two lines of a sale.
+          sale_item_id: l.id,
           product_id: l.product_id,
           product_name: l.product_name,
           quantity: quantities[l.id]
         })),
     [lines, quantities]
   )
+  const chosenKey = JSON.stringify(chosen.map((c) => [c.sale_item_id, c.quantity]))
 
   // Quote on open (for the shift check) and on every change of quantity.
   useEffect(() => {
@@ -82,7 +111,7 @@ export function RefundDialog({
       .refundPreview({ saleId: detail.sale.id, items: chosen })
       .then((p) => {
         if (cancelled) return
-        setPreview(p)
+        setQuote({ key: chosenKey, preview: p })
         setPreviewError('')
       })
       .catch((err: unknown) => {
@@ -92,10 +121,15 @@ export function RefundDialog({
     return () => {
       cancelled = true
     }
-  }, [open, detail.sale.id, chosen])
+  }, [open, detail.sale.id, chosen, chosenKey])
 
+  // A quote for other quantities is not the price of these. Until the matching
+  // one arrives nothing can be booked, so the amount agreed is the amount paid.
+  const preview = quote?.key === chosenKey ? quote.preview : null
   const amount = chosen.length > 0 && preview ? preview.amount : 0
-  const shiftOpen = preview?.shift_open !== false
+  const cash = chosen.length > 0 && preview ? preview.cash : 0
+  const drawerShort = drawerCash !== null && cash > drawerCash + 0.005
+  const shiftOpen = quote?.preview.shift_open !== false
   const canSubmit = chosen.length > 0 && !!preview && !previewError && shiftOpen && !saving
 
   const submit = async (): Promise<void> => {
@@ -107,18 +141,13 @@ export function RefundDialog({
         // Vestigial: the handler refunds as the signed-in user.
         userId: '',
         saleId: detail.sale.id,
-        items: chosen.map((c) => {
-          const quoted = preview.lines.find((l) => l.product_id === c.product_id)
-          const line = lines.find((l) => l.product_id === c.product_id)!
-          return {
-            product_id: c.product_id,
-            product_name: c.product_name,
-            quantity: c.quantity,
-            unit_price: line.unit_price,
-            // Recorded with the refund for reference only; the server prices it.
-            line_total: quoted?.gross ?? 0
-          }
-        }),
+        items: chosen.map((c, i) => ({
+          ...c,
+          unit_price: lines.find((l) => l.id === c.sale_item_id)!.unit_price,
+          // For reference only; the server prices it. The quote has one line per
+          // chosen line, in the same order.
+          line_total: preview.lines[i]?.gross ?? 0
+        })),
         reason: reason.trim() || undefined,
         restock
       })
@@ -134,7 +163,10 @@ export function RefundDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
-      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-2xl">
+      <DialogContent
+        keepOpenOnOutsideClick
+        className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-2xl"
+      >
         <DialogHeader className="shrink-0 border-b px-6 pt-6 pb-4">
           <DialogTitle className="text-xl">Refund {detail.sale.receipt_number}</DialogTitle>
           <DialogDescription className="text-base">
@@ -220,9 +252,7 @@ export function RefundDialog({
                 <Banknote className="size-4" />
                 Cash from drawer
               </dt>
-              <dd className="text-xl font-semibold tabular-nums">
-                {money(chosen.length > 0 && preview ? preview.cash : 0)}
-              </dd>
+              <dd className="text-xl font-semibold tabular-nums">{money(cash)}</dd>
             </div>
             <div className="rounded-xl bg-muted px-4 py-3">
               <dt className="flex items-center gap-1.5 text-sm text-muted-foreground">
@@ -245,7 +275,21 @@ export function RefundDialog({
           )}
         </div>
 
-        <DialogFooter className="shrink-0 gap-3 border-t px-6 py-4">
+        {/* Outside the scroll region, so it is on screen however many lines there are. */}
+        {drawerShort && (
+          <div className="shrink-0 border-t px-6 pt-4">
+            <Alert className="border-warning/30 bg-warning-muted" data-testid="drawer-short">
+              <TriangleAlert className="text-warning" />
+              <AlertTitle className="text-base">Not enough cash in the drawer</AlertTitle>
+              <AlertDescription>
+                This pays out {money(cash)} in cash, but the drawer should only hold{' '}
+                {money(drawerCash)}. You can still refund it.
+              </AlertDescription>
+            </Alert>
+          </div>
+        )}
+
+        <DialogFooter className={cn('shrink-0 gap-3 px-6 py-4', !drawerShort && 'border-t')}>
           <Button
             type="button"
             variant="outline"
@@ -258,7 +302,7 @@ export function RefundDialog({
           </Button>
           <Button size="lg" className="flex-1" disabled={!canSubmit} onClick={submit}>
             {saving ? <Spinner className="size-5" /> : <RotateCcw />}
-            {chosen.length > 0 ? `Refund ${money(amount)}` : 'Refund'}
+            {chosen.length > 0 && preview ? `Refund ${money(amount)}` : 'Refund'}
           </Button>
         </DialogFooter>
       </DialogContent>

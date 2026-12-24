@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { toast } from 'sonner'
 import {
   CreditCard,
   Banknote,
@@ -30,12 +31,14 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { CashNumpad } from '@renderer/components/ui/cash-numpad'
 import { NumberInput } from '@renderer/components/common/number-input'
 import { cn } from '@renderer/lib/utils'
+import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { usePOSStore } from '@renderer/stores/posStore'
 import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { calculateChange, formatCurrency } from '@renderer/lib/calculations'
 import { usePermission } from '@renderer/hooks/usePermission'
 import { isAtLeast } from '../../../../shared/money'
+import { isTenderTooHigh } from '../../../../shared/sale-totals'
 import {
   normalisePhone,
   isValidCustomerPhone,
@@ -87,6 +90,28 @@ function quickTenderAmounts(total: number): number[] {
   return [...new Set(candidates)].filter((a) => a > total + 0.005).slice(0, 3)
 }
 
+/**
+ * Open the drawer for a cash sale that is already committed. The channel reports
+ * a fault as `{ success: false }` rather than rejecting, so a dead printer used
+ * to leave the cashier waiting at a locked drawer with nothing on screen.
+ */
+async function openCashDrawer(): Promise<void> {
+  let reason: string
+  try {
+    const result = await window.electron.printer.openDrawer()
+    // No printer was ever set up here, so there is no drawer on it to open.
+    if (result?.success !== false || result.notConfigured) return
+    reason = ipcErrorMessage(result.error, 'The printer did not respond')
+  } catch (err) {
+    reason = ipcErrorMessage(err, 'The printer did not respond')
+  }
+  toast.error('The cash drawer did not open', {
+    id: 'cash-drawer',
+    description: `The sale is saved. Open the drawer with its key. ${reason}`,
+    duration: 6000
+  })
+}
+
 export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): React.JSX.Element {
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash')
   const [cashReceived, setCashReceived] = useState('')
@@ -98,6 +123,8 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
   const [lookup, setLookup] = useState<CheckoutLookup | null>(null)
   const [purchaseHistory, setPurchaseHistory] = useState<PurchaseHistoryEntry[]>([])
   const inFlight = useRef(false)
+  /** The name a phone lookup put in the box, until it is edited or cleared. */
+  const autoFilledName = useRef<string | null>(null)
 
   const items = usePOSStore((state) => state.items)
   const saleDiscount = usePOSStore((state) => state.saleDiscount)
@@ -113,10 +140,25 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
   const cardEnabled = useSettingsStore((state) => state.settings.card_payment_enabled !== '0')
   const canCreateCustomer = usePermission('customers:create')
 
-  // Clear stale errors each time the dialog opens
+  const resetForm = useCallback((): void => {
+    setPaymentMethod('cash')
+    setCashReceived('')
+    setCardAmount('')
+    setCustomerName('')
+    setCustomerPhone('')
+    setLookup(null)
+    setPurchaseHistory([])
+    setError('')
+    autoFilledName.current = null
+  }, [])
+
+  // Every sale starts from a blank dialog. It stays mounted while closed, so the
+  // last customer's phone, name and history, the cash keyed in and the payment
+  // method were all still there after Cancel, and a card sale left the next one
+  // on Card.
   useEffect(() => {
-    if (open) setError('')
-  }, [open])
+    if (open) resetForm()
+  }, [open, resetForm])
 
   // If card payment is turned off while a card sale is part-entered, fall back to cash
   // so the dialog can never submit a method the pharmacy does not accept.
@@ -133,6 +175,14 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
   const normalisedPhone = normalisePhone(customerPhone)
   const phoneComplete = isValidCustomerPhone(normalisedPhone)
   useEffect(() => {
+    // The number changed, so a name that was filled in from the old one belongs
+    // to someone else. A name the cashier typed is left alone.
+    const filled = autoFilledName.current
+    if (filled !== null) {
+      autoFilledName.current = null
+      setCustomerName((name) => (name === filled ? '' : name))
+    }
+
     if (!phoneComplete || !normalisedPhone) {
       setLookup(null)
       setPurchaseHistory([])
@@ -148,7 +198,10 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
         setLookup({ phone: normalisedPhone, active, heldByRemoved: !!result?.heldByRemoved })
         // A real name on file fills the box; a placeholder ("Customer 4567")
         // does not, so whatever the cashier types is what gets saved.
-        if (active && hasRealCustomerName(active.name, active.phone)) setCustomerName(active.name)
+        if (active && hasRealCustomerName(active.name, active.phone)) {
+          setCustomerName(active.name)
+          autoFilledName.current = active.name
+        }
         const history = active ? await window.electron.customers.purchaseHistory(active.id) : []
         if (!cancelled) setPurchaseHistory(history ?? [])
       } catch {
@@ -183,6 +236,8 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
   const cashReceivedNum = parseFloat(cashReceived) || 0
   const cardAmountNum = parseFloat(cardAmount) || 0
   const change = paymentMethod === 'cash' ? calculateChange(cashReceivedNum, total) : 0
+  // A barcode scanned into the cash field, or a few zeros too many.
+  const tenderTooHigh = paymentMethod === 'cash' && isTenderTooHigh(cashReceivedNum, total)
 
   const handlePaymentMethodChange = (method: PaymentMethod): void => {
     setPaymentMethod(method)
@@ -212,6 +267,13 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
       if (!isAtLeast(cashReceivedNum, total)) {
         setError(
           `Insufficient cash. Need ${formatCurrency(total - cashReceivedNum, currencySymbol)} more.`
+        )
+        return false
+      }
+      if (tenderTooHigh) {
+        setError(
+          `${formatCurrency(cashReceivedNum, currencySymbol)} is far more than the total. ` +
+            'Clear it and enter the cash the customer gave you.'
         )
         return false
       }
@@ -312,11 +374,8 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
       // Drawer is kicked independently of printing. It used to ride inside the
       // receipt byte stream, so a cashier who pressed Close instead of Print — or
       // hit any printer fault — got a committed cash sale with a locked till.
-      if (paymentMethod !== 'card') {
-        window.electron.printer.openDrawer().catch(() => {
-          /* no drawer attached, or printer offline — the sale is already committed */
-        })
-      }
+      // Not awaited: the receipt must not wait on a printer that is timing out.
+      if (paymentMethod !== 'card') void openCashDrawer()
 
       window.electron.display
         .saleComplete({
@@ -328,17 +387,13 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
         })
         .catch(() => {})
 
+      // With the cart, or the closing dialog shows the whole tender as change.
       clearCart()
-      setCashReceived('')
-      setCardAmount('')
-      setCustomerName('')
-      setCustomerPhone('')
-      setLookup(null)
-      setPurchaseHistory([])
+      resetForm()
 
       onComplete(result.sale_id, result.receipt_number)
     } catch (err) {
-      setError((err as Error)?.message || 'Failed to complete sale')
+      setError(ipcErrorMessage(err, 'Failed to complete sale'))
     } finally {
       setProcessing(false)
       // Release the latch on EVERY exit, not just the happy path. It was only
@@ -383,11 +438,13 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
         <div
           className={cn(
             'grid min-h-0 flex-1 gap-6 overflow-y-auto overscroll-contain p-6',
-            'md:grid-cols-[minmax(0,1fr)_20rem]'
+            // Two columns on the till: the customer fields sit under the numpad,
+            // where they are on screen without scrolling at 700px high.
+            'md:grid-cols-[minmax(0,1fr)_20rem] md:grid-rows-[auto_1fr]'
           )}
         >
-          {/* Left: method, tender, change, customer */}
-          <div className="min-w-0 space-y-5">
+          {/* Left: method, tender, change, who the customer is */}
+          <div className="min-w-0 space-y-5 md:row-span-2">
             {/* Payment Method — large touch buttons. Kept first in the DOM: Radix
                 focuses the first tabbable element, and it must be a button, not the
                 cash field (see the scanner guard in CashNumpad). */}
@@ -474,18 +531,24 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
                       'flex items-center justify-between gap-4 rounded-xl px-5 py-4',
                       cashReceivedNum <= 0
                         ? 'bg-muted/50 text-muted-foreground'
-                        : cashCovers
+                        : cashCovers && !tenderTooHigh
                           ? 'bg-success-muted text-success'
                           : 'bg-destructive/10 text-destructive'
                     )}
                   >
                     <span className="text-lg font-semibold">
-                      {cashReceivedNum > 0 && !cashCovers ? 'Short' : 'Change due'}
+                      {tenderTooHigh
+                        ? 'Check the cash amount'
+                        : cashReceivedNum > 0 && !cashCovers
+                          ? 'Short'
+                          : 'Change due'}
                     </span>
                     <span className="truncate text-5xl font-bold tracking-tight tabular-nums">
-                      {cashReceivedNum > 0 && !cashCovers
-                        ? formatCurrency(total - cashReceivedNum, currencySymbol)
-                        : formatCurrency(change, currencySymbol)}
+                      {tenderTooHigh
+                        ? '—'
+                        : cashReceivedNum > 0 && !cashCovers
+                          ? formatCurrency(total - cashReceivedNum, currencySymbol)
+                          : formatCurrency(change, currencySymbol)}
                     </span>
                   </div>
                 )}
@@ -509,65 +572,68 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
               </Field>
             )}
 
-            {/* Customer Info */}
-            <div className="space-y-3 border-t pt-4">
-              <p className="text-base font-medium text-muted-foreground">Customer (Optional)</p>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Field>
-                  <FieldLabel htmlFor="customer-phone">Phone</FieldLabel>
-                  <Input
-                    id="customer-phone"
-                    type="tel"
-                    inputMode="tel"
-                    autoComplete="off"
-                    placeholder="Phone number"
-                    value={customerPhone}
-                    onChange={(e) => setCustomerPhone(e.target.value)}
-                  />
-                </Field>
-                <Field>
-                  <FieldLabel htmlFor="customer-name">Name</FieldLabel>
-                  <Input
-                    id="customer-name"
-                    autoComplete="off"
-                    placeholder="Customer name"
-                    value={customerName}
-                    onChange={(e) => setCustomerName(e.target.value)}
-                  />
-                </Field>
-              </div>
+            {/* What the customer fields will do. In this column because it has the
+                room: under the fields it was off screen at 700px high. */}
+            <CheckoutCustomerNotice plan={customerPlan} historyCount={purchaseHistory.length} />
 
-              <CheckoutCustomerNotice plan={customerPlan} historyCount={purchaseHistory.length} />
-
-              {purchaseHistory.length > 0 && (
-                <div className="max-h-48 overflow-y-auto overscroll-contain rounded-xl border">
-                  <p className="sticky top-0 border-b bg-card px-3 py-2 text-sm font-semibold text-muted-foreground">
-                    Purchase History
-                  </p>
-                  <div className="divide-y">
-                    {purchaseHistory.map((sale) => (
-                      <div key={sale.id} className="px-3 py-2">
-                        <div className="flex justify-between text-sm">
-                          <span className="text-muted-foreground">
-                            {new Date(sale.createdAt).toLocaleDateString()}
-                          </span>
-                          <span className="font-medium tabular-nums">
-                            {formatCurrency(sale.total, currencySymbol)}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-sm text-muted-foreground">
-                          {sale.items.map((item, i) => (
-                            <span key={i}>
-                              {item.productName} &times; {item.quantity}
-                              {i < sale.items.length - 1 ? ', ' : ''}
-                            </span>
-                          ))}
-                        </div>
+            {purchaseHistory.length > 0 && (
+              <div className="max-h-48 overflow-y-auto overscroll-contain rounded-xl border">
+                <p className="sticky top-0 border-b bg-card px-3 py-2 text-sm font-semibold text-muted-foreground">
+                  Purchase History
+                </p>
+                <div className="divide-y">
+                  {purchaseHistory.map((sale) => (
+                    <div key={sale.id} className="px-3 py-2">
+                      <div className="flex justify-between text-sm">
+                        <span className="text-muted-foreground">
+                          {new Date(sale.createdAt).toLocaleDateString()}
+                        </span>
+                        <span className="font-medium tabular-nums">
+                          {formatCurrency(sale.total, currencySymbol)}
+                        </span>
                       </div>
-                    ))}
-                  </div>
+                      <div className="mt-0.5 text-sm text-muted-foreground">
+                        {sale.items.map((item, i) => (
+                          <span key={i}>
+                            {item.productName} &times; {item.quantity}
+                            {i < sale.items.length - 1 ? ', ' : ''}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              )}
+              </div>
+            )}
+          </div>
+
+          {/* Customer. Before the numpad in the DOM, so Tab reaches it without
+              stepping through twelve number keys. */}
+          <div className="min-w-0 space-y-3 border-t pt-4 md:col-start-2 md:row-start-2">
+            <p className="text-base font-medium text-muted-foreground">Customer (Optional)</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="customer-phone">Phone</FieldLabel>
+                <Input
+                  id="customer-phone"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="off"
+                  placeholder="Phone number"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="customer-name">Name</FieldLabel>
+                <Input
+                  id="customer-name"
+                  autoComplete="off"
+                  placeholder="Customer name"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                />
+              </Field>
             </div>
           </div>
 
@@ -579,10 +645,10 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
               value={cashReceived}
               onChange={updateCash}
               onSubmit={handleComplete}
-              className="content-start"
+              className="content-start md:col-start-2 md:row-start-1"
             />
           ) : (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-muted/40 p-6 text-center">
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-muted/40 p-6 text-center md:col-start-2 md:row-start-1">
               <div className="flex size-14 items-center justify-center rounded-full bg-accent text-accent-foreground">
                 <CreditCard className="size-7" />
               </div>

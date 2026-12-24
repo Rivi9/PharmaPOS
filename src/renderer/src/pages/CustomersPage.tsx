@@ -10,7 +10,9 @@ import {
   CalendarDays,
   Pencil,
   UserMinus,
+  UserCheck,
   ShieldX,
+  CircleAlert,
   Users,
   Receipt
 } from 'lucide-react'
@@ -19,6 +21,8 @@ import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
 import { Textarea } from '@renderer/components/ui/textarea'
 import { Skeleton } from '@renderer/components/ui/skeleton'
+import { Switch } from '@renderer/components/ui/switch'
+import { Label } from '@renderer/components/ui/label'
 import {
   Dialog,
   DialogContent,
@@ -55,6 +59,7 @@ interface Customer {
   address: string | null
   notes: string | null
   created_at: string
+  removed?: boolean
   /** Not voided; fully refunded sales still count as a visit. */
   visits?: number
   /** Linked sale totals less refunds. */
@@ -99,24 +104,35 @@ export function CustomersPage(): React.JSX.Element {
   const [formError, setFormError] = useState('')
   const [formErrorField, setFormErrorField] = useState<FormErrorField>('form')
   const [isSaving, setIsSaving] = useState(false)
+  // The Removed customer holding the number just typed, offered for restoring.
+  const [clash, setClash] = useState<Customer | null>(null)
+  const [showRemoved, setShowRemoved] = useState(false)
+  const [loadError, setLoadError] = useState('')
   const { confirm, notify, confirmProps } = useConfirm()
+  const canCreate = usePermission('customers:create')
+  const canUpdate = usePermission('customers:update')
+  const canRemove = usePermission('customers:delete')
   const canErase = usePermission('customers:erase')
 
   const loadCustomers = useCallback(async () => {
     setIsLoading(true)
     try {
-      const data: Customer[] = await window.electron.customers.list(search || undefined)
+      const data: Customer[] = await window.electron.customers.list(
+        search || undefined,
+        showRemoved || undefined
+      )
       setCustomers(data)
+      setLoadError('')
       // Keep the detail panel in step with an edit; a customer filtered out by
       // the search stays on screen as it was.
       setSelected((prev) => (prev ? (data.find((c) => c.id === prev.id) ?? prev) : prev))
     } catch (error) {
-      toast.error('Could not load customers', { description: ipcErrorMessage(error) })
+      setLoadError(ipcErrorMessage(error, 'Could not load customers'))
     } finally {
       setIsLoading(false)
       setHasLoaded(true)
     }
-  }, [search])
+  }, [search, showRemoved])
 
   useEffect(() => {
     const timer = setTimeout(loadCustomers, 300)
@@ -144,6 +160,7 @@ export function CustomersPage(): React.JSX.Element {
   const showFormError = (message: string, field: FormErrorField = 'form'): void => {
     setFormError(message)
     setFormErrorField(field)
+    setClash(null)
   }
 
   const openCreateForm = (): void => {
@@ -154,6 +171,7 @@ export function CustomersPage(): React.JSX.Element {
     setFormAddress('')
     setFormNotes('')
     setFormError('')
+    setClash(null)
     setShowForm(true)
   }
 
@@ -165,6 +183,7 @@ export function CustomersPage(): React.JSX.Element {
     setFormAddress(customer.address ?? '')
     setFormNotes(customer.notes ?? '')
     setFormError('')
+    setClash(null)
     setShowForm(true)
   }
 
@@ -175,12 +194,14 @@ export function CustomersPage(): React.JSX.Element {
     }
     setFormError('')
 
+    // Empty values are sent too: leaving them out made clearing a field on
+    // edit do nothing while the toast said "updated".
     const data = {
       name: formName.trim(),
-      phone: formPhone.trim() || undefined,
-      email: formEmail.trim() || undefined,
-      address: formAddress.trim() || undefined,
-      notes: formNotes.trim() || undefined
+      phone: formPhone.trim(),
+      email: formEmail.trim(),
+      address: formAddress.trim(),
+      notes: formNotes.trim()
     }
 
     // The handlers report failure by throwing, not by returning
@@ -195,7 +216,7 @@ export function CustomersPage(): React.JSX.Element {
       }
     } catch (error) {
       if (/UNIQUE constraint failed: customers.phone/.test(String(error))) {
-        showFormError('Another customer already uses that phone number', 'phone')
+        await explainPhoneClash(data.phone)
       } else {
         showFormError(ipcErrorMessage(error, 'Failed to save customer'))
       }
@@ -206,6 +227,48 @@ export function CustomersPage(): React.JSX.Element {
 
     toast.success(editCustomer ? `${data.name} updated` : `${data.name} added`)
     setShowForm(false)
+    loadCustomers()
+  }
+
+  /** A number can be held by a Removed customer the list does not show. */
+  const explainPhoneClash = async (phone: string): Promise<void> => {
+    const lookup = await window.electron.customers.checkoutLookup(phone).catch(() => null)
+    if (!lookup?.heldByRemoved) {
+      showFormError('Another customer already uses that phone number', 'phone')
+      return
+    }
+    if (!canRemove) {
+      showFormError(
+        'A removed customer uses that phone number. A manager can restore them.',
+        'phone'
+      )
+      return
+    }
+    if (editCustomer) {
+      showFormError(
+        'A removed customer uses that phone number. Turn on "Show removed" to see them.',
+        'phone'
+      )
+      return
+    }
+    const removed: Customer | null = await window.electron.customers
+      .removedByPhone(phone)
+      .catch(() => null)
+    showFormError('A removed customer uses that phone number', 'phone')
+    setClash(removed)
+  }
+
+  const handleRestore = async (customer: Customer): Promise<void> => {
+    let restored: Customer
+    try {
+      restored = await window.electron.customers.restore(userId, customer.id)
+    } catch (error) {
+      await notify('Could not restore customer', ipcErrorMessage(error))
+      return
+    }
+    toast.success(`${restored.name} restored`)
+    setShowForm(false)
+    handleSelect(restored)
     loadCustomers()
   }
 
@@ -271,10 +334,12 @@ export function CustomersPage(): React.JSX.Element {
                 {hasLoaded ? `${customers.length} shown` : 'Loading…'}
               </p>
             </div>
-            <Button onClick={openCreateForm}>
-              <UserPlus className="size-5" />
-              Add
-            </Button>
+            {canCreate && (
+              <Button onClick={openCreateForm}>
+                <UserPlus className="size-5" />
+                Add
+              </Button>
+            )}
           </div>
           <SearchInput
             value={search}
@@ -283,6 +348,15 @@ export function CustomersPage(): React.JSX.Element {
             placeholder="Search by name or phone..."
             className="max-w-none"
           />
+          {canRemove && (
+            <Label
+              htmlFor="show-removed"
+              className="h-12 cursor-pointer gap-3 rounded-lg px-1 text-base font-normal"
+            >
+              <Switch id="show-removed" checked={showRemoved} onCheckedChange={setShowRemoved} />
+              Show removed
+            </Label>
+          )}
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
@@ -292,6 +366,19 @@ export function CustomersPage(): React.JSX.Element {
                 <Skeleton key={i} className="h-16 w-full" />
               ))}
             </div>
+          ) : loadError ? (
+            <Empty className="p-8">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <CircleAlert />
+                </EmptyMedia>
+                <EmptyTitle>Could not load customers</EmptyTitle>
+                <EmptyDescription>{loadError}</EmptyDescription>
+              </EmptyHeader>
+              <Button variant="outline" onClick={loadCustomers}>
+                Try again
+              </Button>
+            </Empty>
           ) : customers.length === 0 ? (
             <Empty className="p-8">
               <EmptyHeader>
@@ -321,7 +408,14 @@ export function CustomersPage(): React.JSX.Element {
                         isSelected && 'bg-accent text-accent-foreground hover:bg-accent'
                       )}
                     >
-                      <span className="text-base font-medium">{c.name}</span>
+                      <span className="flex items-center gap-2 text-base font-medium">
+                        {c.name}
+                        {c.removed && (
+                          <Badge variant="secondary" className="h-6 px-2.5 text-sm">
+                            Removed
+                          </Badge>
+                        )}
+                      </span>
                       {c.phone && (
                         <span
                           className={cn(
@@ -381,6 +475,11 @@ export function CustomersPage(): React.JSX.Element {
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="truncate text-2xl font-semibold">{selected.name}</h2>
+                    {selected.removed && (
+                      <Badge variant="secondary" className="h-6 px-2.5 text-sm">
+                        Removed
+                      </Badge>
+                    )}
                     {!hasRealCustomerName(selected.name, selected.phone) && (
                       <Badge variant="secondary" className="h-6 px-2.5 text-sm">
                         No name yet
@@ -393,14 +492,24 @@ export function CustomersPage(): React.JSX.Element {
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="outline" onClick={() => openEditForm(selected)}>
-                    <Pencil className="size-5" />
-                    Edit
-                  </Button>
-                  <Button variant="outline" onClick={() => handleDelete(selected)}>
-                    <UserMinus className="size-5" />
-                    Remove
-                  </Button>
+                  {!selected.removed && canUpdate && (
+                    <Button variant="outline" onClick={() => openEditForm(selected)}>
+                      <Pencil className="size-5" />
+                      Edit
+                    </Button>
+                  )}
+                  {!selected.removed && canRemove && (
+                    <Button variant="outline" onClick={() => handleDelete(selected)}>
+                      <UserMinus className="size-5" />
+                      Remove
+                    </Button>
+                  )}
+                  {selected.removed && canRemove && (
+                    <Button variant="outline" onClick={() => handleRestore(selected)}>
+                      <UserCheck className="size-5" />
+                      Restore
+                    </Button>
+                  )}
                   {canErase && (
                     <Button variant="destructive" onClick={() => handleErase(selected)}>
                       <ShieldX className="size-5" />
@@ -525,7 +634,10 @@ export function CustomersPage(): React.JSX.Element {
 
       {/* Create/Edit Dialog */}
       <Dialog open={showForm} onOpenChange={setShowForm}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent
+          className="max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain sm:max-w-lg"
+          keepOpenOnOutsideClick
+        >
           <DialogHeader>
             <DialogTitle className="text-xl">
               {editCustomer ? 'Edit Customer' : 'New Customer'}
@@ -565,6 +677,17 @@ export function CustomersPage(): React.JSX.Element {
                   autoComplete="off"
                 />
                 {formErrorField === 'phone' && <FieldError>{formError}</FieldError>}
+                {formErrorField === 'phone' && formError && clash && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="text-foreground"
+                    onClick={() => handleRestore(clash)}
+                  >
+                    <UserCheck className="size-5" />
+                    Restore {clash.name}
+                  </Button>
+                )}
               </Field>
               <Field>
                 <FieldLabel htmlFor="customer-email">Email</FieldLabel>

@@ -1,10 +1,17 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { endOfDay, startOfDay } from 'date-fns'
 import type { DateRange } from 'react-day-picker'
 import { toast } from 'sonner'
 import { ChevronLeft, ChevronRight, Download, RefreshCw, ScrollText } from 'lucide-react'
 import { Badge } from '@renderer/components/ui/badge'
 import { Button } from '@renderer/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle
+} from '@renderer/components/ui/dialog'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import {
   Empty,
@@ -131,6 +138,100 @@ const AUDIT_ACTIONS = [
 
 const ALL_ACTIONS = '__all__'
 
+const PAGE_SIZE = 50
+
+function formatTimestamp(ts: string): string {
+  return new Date(ts).toLocaleString('en-LK', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  })
+}
+
+/** The stored JSON as label / value pairs; text that is not an object is one pair. */
+function detailPairs(details: string | null): [string, unknown][] {
+  if (!details) return []
+  try {
+    const parsed: unknown = JSON.parse(details)
+    if (parsed && typeof parsed === 'object') return Object.entries(parsed)
+  } catch {
+    /* not JSON: shown as it is */
+  }
+  return [['details', details]]
+}
+
+const countLabel = (n: number): string => `${n.toLocaleString()} ${n === 1 ? 'entry' : 'entries'}`
+
+const isNested = (value: unknown): boolean => typeof value === 'object' && value !== null
+
+function ActionBadge({ action }: { action: string }): React.JSX.Element {
+  return (
+    <Badge
+      className={cn(
+        'h-7 rounded-md px-2.5 font-mono text-xs',
+        TONE_CLASSES[ACTION_TONES[action] ?? 'neutral']
+      )}
+    >
+      {action}
+    </Badge>
+  )
+}
+
+/** One entry in full. The table has a line for it, and cuts long details short. */
+function AuditEntryDialog({
+  entry,
+  onClose
+}: {
+  entry: AuditEntry | null
+  onClose: () => void
+}): React.JSX.Element {
+  // Kept while the dialog animates shut, so it does not empty as it goes.
+  const [shown, setShown] = useState(entry)
+  if (entry && entry !== shown) setShown(entry)
+
+  const rows: [string, unknown][] = shown
+    ? [
+        ['entity', shown.entity_type],
+        ...(shown.entity_id ? [['entity id', shown.entity_id] as [string, unknown]] : []),
+        ...detailPairs(shown.details)
+      ]
+    : []
+
+  return (
+    <Dialog open={entry !== null} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col sm:max-w-2xl">
+        <DialogHeader className="shrink-0 gap-3 pr-10">
+          <DialogTitle className="text-xl font-semibold">
+            <ActionBadge action={shown?.action ?? ''} />
+          </DialogTitle>
+          <DialogDescription className="text-base">
+            {shown && `${formatTimestamp(shown.timestamp)} by ${shown.user_name ?? 'system'}`}
+          </DialogDescription>
+        </DialogHeader>
+        <dl className="grid min-h-0 grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-4 gap-y-3 overflow-y-auto overscroll-contain text-base">
+          {rows.map(([label, value], i) => (
+            // The index keeps a detail called "entity" apart from the entry's own.
+            <div key={`${i}-${label}`} className="contents">
+              <dt className="wrap-anywhere text-muted-foreground">{label.replaceAll('_', ' ')}</dt>
+              <dd
+                className={cn(
+                  'wrap-anywhere whitespace-pre-wrap',
+                  isNested(value) && 'font-mono text-sm'
+                )}
+              >
+                {isNested(value) ? JSON.stringify(value, null, 2) : String(value ?? '—')}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function AuditLogPage(): React.JSX.Element {
   const { user } = useAuthStore()
   const userId = user?.id ?? ''
@@ -141,8 +242,20 @@ export function AuditLogPage(): React.JSX.Element {
   const [page, setPage] = useState(0)
   const [actionFilter, setActionFilter] = useState('')
   const [dateRange, setDateRange] = useState<DateRange | undefined>(undefined)
-  const [pageSearch, setPageSearch] = useState('')
-  const PAGE_SIZE = 50
+  const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
+  const [selected, setSelected] = useState<AuditEntry | null>(null)
+  // Counts the requests, so a slow answer to an earlier search cannot replace
+  // the results of the latest one.
+  const latestRequest = useRef(0)
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim())
+      setPage(0)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [search])
 
   // Day boundaries in local time, sent as ISO UTC to match the stored timestamps.
   const startDate = dateRange?.from ? startOfDay(dateRange.from).toISOString() : undefined
@@ -151,23 +264,27 @@ export function AuditLogPage(): React.JSX.Element {
     : undefined
 
   const loadEntries = useCallback(async () => {
+    const request = ++latestRequest.current
     setIsLoading(true)
     try {
       const result = await window.electron.audit.query(userId, {
         limit: PAGE_SIZE,
         offset: page * PAGE_SIZE,
         action: actionFilter || undefined,
+        search: debouncedSearch || undefined,
         startDate,
         endDate
       })
+      if (request !== latestRequest.current) return
       setEntries(result.entries)
       setTotal(result.total)
     } catch (error) {
+      if (request !== latestRequest.current) return
       toast.error('Could not load the audit log', { description: ipcErrorMessage(error) })
     } finally {
-      setIsLoading(false)
+      if (request === latestRequest.current) setIsLoading(false)
     }
-  }, [page, actionFilter, startDate, endDate, userId])
+  }, [page, actionFilter, debouncedSearch, startDate, endDate, userId])
 
   useEffect(() => {
     loadEntries()
@@ -177,54 +294,26 @@ export function AuditLogPage(): React.JSX.Element {
     try {
       const result = (await window.electron.audit.exportCsv(userId, {
         action: actionFilter || undefined,
+        search: debouncedSearch || undefined,
         startDate,
         endDate
-      })) as { success?: boolean; cancelled?: boolean; filePath?: string } | undefined
+      })) as { success?: boolean; filePath?: string; entries?: number } | undefined
       if (result?.success) {
-        toast.success('Audit log exported', { description: result.filePath })
+        toast.success('Audit log exported', {
+          description: `${countLabel(result.entries ?? 0)} saved to ${result.filePath}`
+        })
       }
     } catch (error) {
       toast.error('Could not export the audit log', { description: ipcErrorMessage(error) })
     }
   }
 
-  const formatTimestamp = (ts: string): string => {
-    return new Date(ts).toLocaleString('en-LK', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit'
-    })
-  }
+  const summarise = (details: string | null): string =>
+    detailPairs(details)
+      .map(([k, v]) => `${k}: ${isNested(v) ? JSON.stringify(v) : v}`)
+      .join(', ')
 
-  const parseDetails = (details: string | null): string => {
-    if (!details) return ''
-    try {
-      const obj = JSON.parse(details)
-      return Object.entries(obj)
-        .map(([k, v]) => `${k}: ${typeof v === 'object' && v !== null ? JSON.stringify(v) : v}`)
-        .join(', ')
-    } catch {
-      return details
-    }
-  }
-
-  // Narrows only the page already on screen; the server-side filters are the
-  // action and date pickers.
-  const visibleEntries = useMemo(() => {
-    const q = pageSearch.trim().toLowerCase()
-    if (!q) return entries
-    return entries.filter((e) =>
-      [e.user_name ?? 'system', e.action, e.entity_type, e.entity_id ?? '', e.details ?? '']
-        .join(' ')
-        .toLowerCase()
-        .includes(q)
-    )
-  }, [entries, pageSearch])
-
-  const hasFilters = Boolean(actionFilter || dateRange?.from)
+  const hasFilters = Boolean(debouncedSearch || actionFilter || dateRange?.from)
 
   return (
     <div className="flex h-full flex-col gap-4 bg-canvas p-6">
@@ -233,7 +322,7 @@ export function AuditLogPage(): React.JSX.Element {
         <div>
           <h1 className="text-2xl font-semibold">Audit Log</h1>
           <p className="text-base text-muted-foreground">
-            Immutable record of all system actions — {total.toLocaleString()} entries
+            Immutable record of all system actions — {countLabel(total)}
           </p>
         </div>
         <div className="flex gap-3">
@@ -279,9 +368,11 @@ export function AuditLogPage(): React.JSX.Element {
         />
 
         <SearchInput
-          value={pageSearch}
-          onValueChange={setPageSearch}
-          placeholder="Search this page (user, entity, details)…"
+          value={search}
+          onValueChange={setSearch}
+          loading={isLoading && entries.length > 0}
+          placeholder="Search the whole log…"
+          aria-label="Search the audit log"
           className="min-w-64 flex-1"
         />
       </div>
@@ -294,7 +385,7 @@ export function AuditLogPage(): React.JSX.Element {
               <Skeleton key={i} className="h-10 w-full" />
             ))}
           </div>
-        ) : visibleEntries.length === 0 ? (
+        ) : entries.length === 0 ? (
           <Empty>
             <EmptyHeader>
               <EmptyMedia variant="icon">
@@ -302,11 +393,9 @@ export function AuditLogPage(): React.JSX.Element {
               </EmptyMedia>
               <EmptyTitle>No audit entries found</EmptyTitle>
               <EmptyDescription>
-                {pageSearch
-                  ? 'Nothing on this page matches your search.'
-                  : hasFilters
-                    ? 'Try a different action or date range.'
-                    : 'Actions will appear here as the system is used.'}
+                {hasFilters
+                  ? 'Try another search, action or date range.'
+                  : 'Actions will appear here as the system is used.'}
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -322,10 +411,21 @@ export function AuditLogPage(): React.JSX.Element {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {visibleEntries.map((entry) => {
-                const details = parseDetails(entry.details)
+              {entries.map((entry) => {
+                const details = summarise(entry.details)
                 return (
-                  <TableRow key={entry.id}>
+                  <TableRow
+                    key={entry.id}
+                    tabIndex={0}
+                    className="cursor-pointer touch-manipulation"
+                    onClick={() => setSelected(entry)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setSelected(entry)
+                      }
+                    }}
+                  >
                     <TableCell className="pl-4 text-sm tabular-nums text-muted-foreground">
                       {formatTimestamp(entry.timestamp)}
                     </TableCell>
@@ -335,22 +435,12 @@ export function AuditLogPage(): React.JSX.Element {
                       )}
                     </TableCell>
                     <TableCell>
-                      <Badge
-                        className={cn(
-                          'h-7 rounded-md px-2.5 font-mono text-xs',
-                          TONE_CLASSES[ACTION_TONES[entry.action] ?? 'neutral']
-                        )}
-                      >
-                        {entry.action}
-                      </Badge>
+                      <ActionBadge action={entry.action} />
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground">
                       {entry.entity_type}
                     </TableCell>
-                    <TableCell
-                      className="truncate pr-4 text-sm text-muted-foreground"
-                      title={details}
-                    >
+                    <TableCell className="truncate pr-4 text-sm text-muted-foreground">
                       {details}
                     </TableCell>
                   </TableRow>
@@ -387,6 +477,8 @@ export function AuditLogPage(): React.JSX.Element {
           </div>
         </div>
       )}
+
+      <AuditEntryDialog entry={selected} onClose={() => setSelected(null)} />
     </div>
   )
 }

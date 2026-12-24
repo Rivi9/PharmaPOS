@@ -1,7 +1,8 @@
 import { PrinterHandle } from './thermal-printer'
 import { EscPosBuilder } from './escpos-builder'
 import { getDatabase } from '../database'
-import { buildReceipt } from '../../../shared/receipt'
+import { amountRow, buildReceipt, formatReceiptDateTime } from '../../../shared/receipt'
+import { round2 } from '../../../shared/money'
 
 export interface ReceiptData {
   sale: {
@@ -28,28 +29,6 @@ export interface ReceiptData {
   user: {
     full_name: string
   }
-}
-
-interface Column {
-  text: string
-  align: 'LEFT' | 'CENTER' | 'RIGHT'
-  width: number // proportion 0..1, columns must sum to 1.0
-}
-
-/** Format a row of columns into a fixed-width string */
-function tableRow(columns: Column[], totalWidth: number): string {
-  return columns
-    .map((col) => {
-      const chars = Math.floor(col.width * totalWidth)
-      const text = col.text.length > chars ? col.text.substring(0, chars) : col.text
-      if (col.align === 'RIGHT') return text.padStart(chars)
-      if (col.align === 'CENTER') {
-        const pad = Math.floor((chars - text.length) / 2)
-        return ' '.repeat(pad) + text + ' '.repeat(chars - text.length - pad)
-      }
-      return text.padEnd(chars)
-    })
-    .join('')
 }
 
 /** Format and print receipt */
@@ -113,21 +92,22 @@ export async function printShiftReport(
     ended_at: string
     opening_cash: number
     closing_cash: number
+    /** Ignored: the report adds up its own lines, so the paper always balances. */
     expected_cash?: number
   }
 ): Promise<void> {
   const db = getDatabase()
 
   /**
-   * The sales figures are computed HERE, from the shift's own rows.
+   * The figures are computed HERE, from the shift's own rows.
    *
    * They used to be parameters. The only caller had no honest source for the
    * transaction count or the card split, so wiring this up (L6) would have meant
    * printing zeros on a report the cashier hands over with the drawer — worse
    * than not printing it. Voided sales are excluded. A fully refunded sale is
-   * counted — its money was taken — and its refund appears under Refunds Paid
-   * Out, the way computeShiftExpectedCash sees the drawer; excluding it too
-   * took the refund off twice.
+   * counted — its money was taken — and its refund appears among the refunds, the
+   * way computeShiftExpectedCash sees the drawer; excluding it too took the refund
+   * off twice.
    */
   const totals = db
     .prepare(
@@ -146,12 +126,37 @@ export async function printShiftReport(
     card_sales: number
   }
 
-  const refunded = db
+  // Cash and card apart: only the cash part left the drawer.
+  const refunds = db
     .prepare(
-      `SELECT COALESCE(SUM(total_refunded), 0) as refunded
+      `SELECT COALESCE(SUM(cash_refunded), 0) as cash,
+              COALESCE(SUM(total_refunded - cash_refunded), 0) as card
        FROM sale_refunds WHERE shift_id = ?`
     )
-    .get(shiftData.shift_id) as { refunded: number }
+    .get(shiftData.shift_id) as { cash: number; card: number }
+
+  const movements = db
+    .prepare(
+      `SELECT type, amount, reason, created_at FROM cash_movements
+       WHERE shift_id = ? ORDER BY created_at, rowid`
+    )
+    .all(shiftData.shift_id) as Array<{
+    type: 'in' | 'out'
+    amount: number
+    reason: string
+    created_at: string
+  }>
+  const moved = (type: 'in' | 'out'): number =>
+    round2(movements.filter((m) => m.type === type).reduce((sum, m) => sum + m.amount, 0))
+  const cashIn = moved('in')
+  const cashOut = moved('out')
+
+  // The same sum as computeShiftExpectedCash, from the very figures printed.
+  const expected = round2(
+    shiftData.opening_cash + totals.cash_sales + cashIn - cashOut - refunds.cash
+  )
+  const difference = round2(shiftData.closing_cash - expected)
+
   const currency =
     (
       db.prepare('SELECT value FROM settings WHERE key = ?').get('currency_symbol') as
@@ -160,18 +165,11 @@ export async function printShiftReport(
     )?.value || 'Rs.'
 
   const width = handle.width
-  const line = '-'.repeat(width)
-
-  const row = (left: string, right: string): string =>
-    tableRow(
-      [
-        { text: left, align: 'LEFT', width: 0.6 },
-        { text: right, align: 'RIGHT', width: 0.4 }
-      ],
-      width
-    ) + '\n'
-
-  const diff = shiftData.closing_cash - (shiftData.expected_cash ?? 0)
+  const line = '-'.repeat(width) + '\n'
+  const money = (amount: number): string => `${currency}${amount.toFixed(2)}`
+  // amountRow never cuts the right-hand side. The old row gave it 40% of the paper,
+  // which on 58mm lost "SHORT" from a difference of Rs. 10,000 or more.
+  const row = (label: string, value: string): string => amountRow(label, value, width) + '\n'
 
   const b = new EscPosBuilder()
   b.align('CT')
@@ -180,29 +178,52 @@ export async function printShiftReport(
     .text('SHIFT REPORT\n')
     .bold(false)
     .size(1, 1)
-    .text(line + '\n')
+    .text(line)
     .align('LT')
     .text(`Cashier: ${shiftData.user_name}\n`)
-    .text(`Started: ${new Date(shiftData.started_at).toLocaleString()}\n`)
-    .text(`Ended: ${new Date(shiftData.ended_at).toLocaleString()}\n`)
-    .text(line + '\n')
-    .text('CASH SUMMARY\n')
-    .text(row('Opening Cash:', `${currency}${shiftData.opening_cash.toFixed(2)}`))
-    .text(row('Expected Cash:', `${currency}${(shiftData.expected_cash ?? 0).toFixed(2)}`))
-    .text(row('Actual Cash:', `${currency}${shiftData.closing_cash.toFixed(2)}`))
+    .text(`Started: ${formatReceiptDateTime(shiftData.started_at)}\n`)
+    .text(`Ended: ${formatReceiptDateTime(shiftData.ended_at)}\n`)
+    .text(line)
+    // Laid out as the sum it is, so whoever counts the drawer can check it by hand.
+    .text('CASH DRAWER\n')
+    .text(row('Opening Cash:', money(shiftData.opening_cash)))
+    .text(row('+ Cash Sales:', money(totals.cash_sales)))
+    .text(row('+ Cash In:', money(cashIn)))
+    .text(row('- Cash Out:', money(cashOut)))
+    .text(row('- Cash Refunds:', money(refunds.cash)))
+    .text(row('= Expected Cash:', money(expected)))
+    .text(row('Counted Cash:', money(shiftData.closing_cash)))
     .bold(true)
     .text(
-      row('Difference:', `${currency}${Math.abs(diff).toFixed(2)} ${diff >= 0 ? 'OVER' : 'SHORT'}`)
+      row(
+        'Difference:',
+        difference === 0
+          ? 'BALANCED'
+          : `${money(Math.abs(difference))} ${difference > 0 ? 'OVER' : 'SHORT'}`
+      )
     )
     .bold(false)
-    .text(line + '\n')
-    .text('SALES SUMMARY\n')
+    .text(line)
+
+  if (movements.length > 0) {
+    b.text('CASH IN / OUT\n')
+    for (const m of movements) {
+      const time = formatReceiptDateTime(m.created_at).slice(-5)
+      b.text(row(`${time} ${m.type === 'in' ? 'IN' : 'OUT'}`, money(m.amount)))
+      // On a line of its own, so the amount can never push the reason off the paper.
+      b.text(`  ${m.reason}\n`)
+    }
+    b.text(line)
+  }
+
+  b.text('SALES SUMMARY\n')
     .text(row('Transactions:', totals.transaction_count.toString()))
-    .text(row('Total Sales:', `${currency}${totals.total_sales.toFixed(2)}`))
-    .text(row('Cash Taken:', `${currency}${totals.cash_sales.toFixed(2)}`))
-    .text(row('Card Sales:', `${currency}${totals.card_sales.toFixed(2)}`))
-    .text(row('Refunds Paid Out:', `${currency}${refunded.refunded.toFixed(2)}`))
-    .text(line + '\n')
+    .text(row('Total Sales:', money(totals.total_sales)))
+    .text(row('Paid in Cash:', money(totals.cash_sales)))
+    .text(row('Paid by Card:', money(totals.card_sales)))
+    .text(row('Refunds in Cash:', money(refunds.cash)))
+    .text(row('Refunds to Card:', money(refunds.card)))
+    .text(line)
     .align('CT')
     .text('End of Shift Report\n')
     .feed(2)

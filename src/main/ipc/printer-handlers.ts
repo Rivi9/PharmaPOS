@@ -1,9 +1,12 @@
-import { ipcMain } from 'electron'
+import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { IPC_CHANNELS } from './channels'
-import { withPermission } from './middleware'
+import { withPermission, actingUserId } from './middleware'
+import { logAudit } from '../services/audit'
 import {
   initializePrinter,
   getPrinterConfig,
+  getActivePrinterConfig,
+  PrinterNotConfiguredError,
   savePrinterConfig,
   testPrinter,
   openCashDrawer,
@@ -17,6 +20,28 @@ import {
   unsupportedCharacters,
   resetUnsupportedCharacters
 } from '../services/printer/escpos-builder'
+
+/**
+ * Record a change to where receipts go. `saved: false` is the wizard's Test,
+ * which redirects this till until it is restarted without saving anything.
+ */
+function auditPrinterChange(
+  event: IpcMainInvokeEvent,
+  before: PrinterConfig,
+  after: PrinterConfig,
+  saved: boolean
+): void {
+  const keys = ['type', 'interface', 'path', 'ip', 'port', 'width'] as const
+  // '' and "not set" mean the same thing to the printer code.
+  if (keys.every((key) => (before[key] || null) === (after[key] || null))) return
+  logAudit({
+    userId: actingUserId(event),
+    action: 'SETTINGS_UPDATED',
+    entityType: 'setting',
+    entityId: 'printer',
+    details: { from: before, to: after, saved }
+  })
+}
 
 /**
  * None of these channels had a session or permission check. Saving or
@@ -36,7 +61,11 @@ export function registerPrinterHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.PRINTER_INITIALIZE, async (event, config?: PrinterConfig) => {
     try {
-      await withPermission(event, 'settings:update', () => initializePrinter(config))
+      await withPermission(event, 'settings:update', () => {
+        const before = getActivePrinterConfig()
+        initializePrinter(config)
+        auditPrinterChange(event, before, getActivePrinterConfig(), config === undefined)
+      })
       return { success: true }
     } catch (error) {
       console.warn('Printer initialize failed:', (error as Error).message)
@@ -56,7 +85,11 @@ export function registerPrinterHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.PRINTER_SAVE_CONFIG, async (event, config: PrinterConfig) => {
     try {
-      await withPermission(event, 'settings:update', () => savePrinterConfig(config))
+      await withPermission(event, 'settings:update', () => {
+        const before = getPrinterConfig()
+        savePrinterConfig(config)
+        auditPrinterChange(event, before, getPrinterConfig(), true)
+      })
       return { success: true }
     } catch (error) {
       console.warn('Printer save config failed:', (error as Error).message)
@@ -112,6 +145,11 @@ export function registerPrinterHandlers(): void {
       await withPermission(event, 'sales:create', () => openCashDrawer())
       return { success: true }
     } catch (error) {
+      // Not a fault: a shop with no printer has no drawer on it either, and this
+      // runs after every cash sale. Flagged so the till can stay quiet.
+      if (error instanceof PrinterNotConfiguredError) {
+        return { success: false, notConfigured: true, error: error.message }
+      }
       console.warn('Open cash drawer failed:', (error as Error).message)
       return { success: false, error: (error as Error).message }
     }

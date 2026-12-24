@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { launchApp, type LaunchedApp } from './helpers/app'
+import { launchApp, ipc, type LaunchedApp } from './helpers/app'
 import { ADMIN, completeSetup } from './helpers/flows'
 import { query, seedUser, setLockedUntil } from './helpers/seed'
 
@@ -119,5 +119,122 @@ test.describe('login lockout', () => {
     await expect(loginButton).toBeEnabled()
     await loginButton.click()
     await expect(page.getByText(/Opening Cash/i)).toBeVisible({ timeout: 20_000 })
+  })
+})
+
+interface LoginAnswer {
+  success: boolean
+  error?: string
+  lockedUntil?: string
+}
+
+/** Log in as the cashier with each PIN, all sent at the same time. */
+async function attemptPins(pins: string[]): Promise<LoginAnswer[]> {
+  return ctx.page.evaluate(
+    ({ userId, list }) => Promise.all(list.map((pin) => window.electron.login({ userId, pin }))),
+    { userId: CASHIER.id, list: pins }
+  )
+}
+
+const lockState = (): { failed_attempts: number; locked_until: string | null } =>
+  query<{ failed_attempts: number; locked_until: string | null }>(
+    ctx.dbPath,
+    'SELECT failed_attempts, locked_until FROM users WHERE id = ?',
+    CASHIER.id
+  )[0]
+
+const auditCount = (action: string): number =>
+  query(
+    ctx.dbPath,
+    'SELECT id FROM audit_log WHERE action = ? AND entity_id = ?',
+    action,
+    CASHIER.id
+  ).length
+
+/**
+ * The failure count was read before the slow bcrypt compare and written after
+ * it, so attempts sent together all read 0 and all wrote 1: any number of PINs
+ * could be tried for the price of one.
+ */
+test.describe('attempts sent at the same time', () => {
+  test('are each counted, and only three PINs are ever compared', async () => {
+    const answers = await attemptPins(Array.from({ length: 30 }, () => '1111'))
+
+    expect(answers.filter((a) => a.success)).toHaveLength(0)
+    expect(lockState().failed_attempts).toBe(3)
+    expect(new Date(lockState().locked_until ?? 0).getTime()).toBeGreaterThan(Date.now())
+    // The locking attempt and the 27 refused after it all carry the unlock time.
+    expect(answers.filter((a) => a.lockedUntil)).toHaveLength(28)
+    expect(auditCount('USER_LOGIN_FAILED')).toBe(2)
+    expect(auditCount('USER_LOCKED_OUT')).toBe(1)
+  })
+
+  test('the right PIN hidden among wrong ones is refused once the account locks', async () => {
+    const answers = await attemptPins(['1111', '2222', '3333', '4444', CASHIER.pin])
+    expect(answers.map((a) => a.success)).toEqual([false, false, false, false, false])
+    expect(auditCount('USER_LOGIN')).toBe(0)
+  })
+
+  test('the right PIN on the attempt that would lock signs in and clears the count', async () => {
+    for (const pin of ['1111', '2222']) await attemptPins([pin])
+    expect(lockState().failed_attempts).toBe(2)
+
+    const [answer] = await attemptPins([CASHIER.pin])
+    expect(answer).toMatchObject({ success: true })
+    expect(lockState()).toEqual({ failed_attempts: 0, locked_until: null })
+    expect(auditCount('USER_LOCKED_OUT')).toBe(0)
+  })
+})
+
+/** The admin reset the PIN, and the cashier was still told to wait 15 minutes. */
+test.describe('an admin reset lifts the lockout', () => {
+  /** Lock the cashier for 15 minutes, then sign this renderer in as the admin. */
+  async function lockCashierAndSignInAsAdmin(): Promise<void> {
+    setLockedUntil(ctx.dbPath, CASHIER.username, new Date(Date.now() + 15 * 60_000))
+    const [admin] = query<{ id: string }>(
+      ctx.dbPath,
+      'SELECT id FROM users WHERE username = ?',
+      ADMIN.username
+    )
+    expect(
+      await ipc(
+        ctx.page,
+        `window.electron.login({ userId: '${admin.id}', password: '${ADMIN.password}' })`
+      )
+    ).toMatchObject({ success: true })
+  }
+
+  test('a new PIN works straight away', async () => {
+    await lockCashierAndSignInAsAdmin()
+    expect(
+      await ipc(ctx.page, `window.electron.users.update('', '${CASHIER.id}', { pin_code: '9753' })`)
+    ).toBe('OK')
+    expect(lockState()).toEqual({ failed_attempts: 0, locked_until: null })
+    expect((await attemptPins(['9753']))[0]).toMatchObject({ success: true })
+  })
+
+  test('a new password works straight away', async () => {
+    await lockCashierAndSignInAsAdmin()
+    expect(
+      await ipc(
+        ctx.page,
+        `window.electron.users.changePassword('', '${CASHIER.id}', 'brandnewpass1')`
+      )
+    ).toBe('OK')
+    expect(
+      await ipc(
+        ctx.page,
+        `window.electron.login({ userId: '${CASHIER.id}', password: 'brandnewpass1' })`
+      )
+    ).toMatchObject({ success: true })
+  })
+
+  test('an edit that leaves the PIN and password alone does not', async () => {
+    await lockCashierAndSignInAsAdmin()
+    await ipc(
+      ctx.page,
+      `window.electron.users.update('', '${CASHIER.id}', { full_name: 'Kamal C.' })`
+    )
+    expect(lockState().locked_until).not.toBeNull()
   })
 })

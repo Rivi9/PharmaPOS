@@ -119,7 +119,13 @@ test.describe('inventory validation', () => {
   test('a blank expiry is stored as NULL, not an empty string', async () => {
     // H8: `''` sorts below every date comparison, which silently suppressed every
     // expiry warning for that product.
-    seedProduct(ctx.dbPath)
+    // Only a product that does not track expiry may be received without one.
+    const p = seedProduct(ctx.dbPath)
+    const off = await ipc(
+      ctx.page,
+      `window.electron.updateProduct('x', '${p.productId}', { track_expiry: 0 })`
+    )
+    expect(off).toMatchObject({ success: true })
     const made = await ipc(ctx.page, batch({ expiry_date: '' }))
     expect(made).toMatchObject({ success: true })
     expect(query(ctx.dbPath, "SELECT id FROM stock_batches WHERE expiry_date = ''")).toHaveLength(0)
