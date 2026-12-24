@@ -211,8 +211,8 @@ export function BatchHistoryDialog({ batch, onClose }: BatchHistoryDialogProps):
                   </div>
                 )}
                 <p className="mt-2 text-sm text-muted-foreground">
-                  Voided and refunded sales are listed but excluded from the totals, so the recall
-                  trail stays complete.
+                  Voided sales and refunded units are listed but excluded from the totals, so the
+                  recall trail stays complete.
                 </p>
               </div>
             </>
