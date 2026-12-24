@@ -10,19 +10,31 @@
  * 'pass'); from the fourth key on they are 'capture'. The caller notes the state
  * of the field at 'start' and puts it back at 'capture' or 'scan'.
  *
+ * A pause can fall inside the first keys, from a wireless scanner or a busy till.
+ * Those keys then look like typing and the rest like a shorter scan. Nothing in the
+ * timing tells that from a person who typed "12" and then scanned, so the verdict
+ * carries the keys just before the scan as `previous` and the caller decides: if
+ * the two together are a product's code, it was one scan.
+ *
  * Times come from the caller (`event.timeStamp`), never from a clock here: the
  * operating system stamps the key press, so a busy renderer that handles the
  * keys late still sees the real gaps.
  */
 export type ScanVerdict =
-  /** First key after a pause: typing, or the start of a scan. Let it through. */
-  | { kind: 'start' }
+  /**
+   * First key after a pause: typing, or the start of a scan. Let it through.
+   * `joined`: so soon after the last keys that they may belong together.
+   */
+  | { kind: 'start'; joined: boolean }
   /** Not (yet) a scan. Let it through. */
   | { kind: 'pass' }
   /** Part of a scan in progress. Swallow it. */
   | { kind: 'capture' }
-  /** The Enter that ends a scan. Swallow it and use `code`. */
-  | { kind: 'scan'; code: string }
+  /**
+   * The Enter that ends a scan. Swallow it and use `code`. `previous` is what was
+   * typed just before, or '': the start of the code, if a pause split it.
+   */
+  | { kind: 'scan'; code: string; previous: string }
 
 /** A longer gap than this starts a new run of keys. */
 const MAX_GAP_MS = 50
@@ -38,6 +50,9 @@ const MIN_CODE_LENGTH = 3
  */
 export const SCAN_IDLE_MS = 150
 
+/** Keys this soon after the last ones may be the rest of a scan that paused. */
+const JOIN_GAP_MS = 250
+
 /** Held or toggled by the scanner itself to send a capital letter. */
 const MODIFIERS = new Set(['Shift', 'CapsLock', 'Control', 'Alt', 'AltGraph', 'Meta', 'NumLock'])
 
@@ -47,6 +62,8 @@ export class ScanDetector {
   private certain = false
   /** The characters of the current run. */
   text = ''
+  /** The runs just before it, no more than `JOIN_GAP_MS` apart. */
+  private previous = ''
 
   /**
    * Judge one keydown. `key` is `KeyboardEvent.key`; pass 'Unidentified' for
@@ -59,11 +76,11 @@ export class ScanDetector {
       this.text !== '' && at - this.lastAt <= (this.certain ? SCAN_IDLE_MS : MAX_GAP_MS)
 
     if (key === 'Enter') {
-      const code = this.text
+      const { text: code, previous } = this
       const scanned =
         continues && (this.certain || (code.length >= MIN_CODE_LENGTH && this.isFast(at)))
       this.reset()
-      return scanned ? { kind: 'scan', code } : { kind: 'pass' }
+      return scanned ? { kind: 'scan', code, previous } : { kind: 'pass' }
     }
 
     if (key.length !== 1) {
@@ -78,10 +95,13 @@ export class ScanDetector {
     }
 
     if (!continues) {
+      const joined = this.text !== '' && !this.certain && at - this.lastAt <= JOIN_GAP_MS
+      const previous = joined ? this.previous + this.text : ''
       this.reset()
+      this.previous = previous
       this.text = key
       this.startedAt = this.lastAt = at
-      return { kind: 'start' }
+      return { kind: 'start', joined }
     }
 
     this.certain ||= this.text.length + 1 >= CERTAIN_LENGTH && this.isFast(at)
@@ -92,6 +112,7 @@ export class ScanDetector {
 
   reset(): void {
     this.text = ''
+    this.previous = ''
     this.certain = false
   }
 

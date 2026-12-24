@@ -4,6 +4,7 @@ import { ListIcon } from 'lucide-react'
 import { InputGroupButton } from '@renderer/components/ui/input-group'
 import { SearchCombobox } from '@renderer/components/common/search-combobox'
 import { ProductOption } from '@renderer/components/common/product-option'
+import type { TypedBeforeScan } from '@renderer/hooks/useBarcodeScanner'
 import { playErrorBeep } from '@renderer/lib/error-beep'
 import { usePOSStore } from '@renderer/stores/posStore'
 import { SearchModal } from './SearchModal'
@@ -12,8 +13,16 @@ import { daysUntil } from '../../../../shared/dates'
 
 /** What the till does with a barcode scanned anywhere on the screen. */
 export interface ProductEntryHandle {
-  /** Look the code up and add the product, as Enter in the box does. */
-  scan: (code: string) => void
+  /**
+   * Look the code up and add the product, as Enter in the box does. `typed` is what
+   * was typed just before the scan: the start of its code, if a pause split it.
+   */
+  scan: (code: string, typed: TypedBeforeScan | null) => void
+  /**
+   * For a scan that is ignored: take `typed` back out of its field if it was the
+   * start of the code, and leave it if a person typed it.
+   */
+  undoIfOneScan: (code: string, typed: TypedBeforeScan) => Promise<boolean>
   /** Search the open Browse list for the code. */
   searchList: (code: string) => void
 }
@@ -95,31 +104,41 @@ export function ProductEntry({
   }
 
   /**
+   * The product with exactly this code. A scan is never anything else: the search
+   * also matches part of a barcode, SKU or name, so a code missing from the
+   * catalogue, or read half, used to put whichever medicine contained it into the
+   * cart.
+   */
+  const findExact = async (code: string): Promise<Product | null> => {
+    const product = await window.electron.getProductByBarcode(code)
+    if (product) return product
+    const found: (Product & { search_rank?: number })[] = await window.electron.searchProducts(
+      bareCode(code) || code,
+      SUGGESTION_LIMIT
+    )
+    return found.find((p) => p.search_rank === 0 || bareCode(p.barcode) === bareCode(code)) ?? null
+  }
+
+  /**
    * Enter without choosing a row: a scanner, or a typed code. Exact barcode is
    * the fast path; otherwise the ranked search decides — one hit (or an exact
    * SKU/barcode at rank 0) goes straight in, several open the full search list.
-   *
-   * A scan is only ever an exact code. The search also matches part of a barcode,
-   * SKU or name, so a code missing from the catalogue, or read half, used to put
-   * whichever medicine happened to contain it into the cart.
    */
   const lookUp = async (typed: string, scanned: boolean): Promise<void> => {
     // The cashier may be typing the next name already; only clear this text.
     const clearTyped = (): void => setQuery((q) => (q.trim() === typed ? '' : q))
     try {
-      const exact = await window.electron.getProductByBarcode(typed)
+      const exact = scanned
+        ? await findExact(typed)
+        : await window.electron.getProductByBarcode(typed)
       if (exact) {
         clearTyped()
         if (!addToCart(exact)) playErrorBeep()
         return
       }
-      const found: (Product & { search_rank?: number })[] = await window.electron.searchProducts(
-        (scanned && bareCode(typed)) || typed,
-        SUGGESTION_LIMIT
-      )
-      const matches = scanned
-        ? found.filter((p) => p.search_rank === 0 || bareCode(p.barcode) === bareCode(typed))
-        : found
+      const matches: (Product & { search_rank?: number })[] = scanned
+        ? []
+        : await window.electron.searchProducts(typed, SUGGESTION_LIMIT)
       clearTyped()
       if (matches.length === 0) {
         toast.error(`Nothing matches "${typed}"`)
@@ -130,8 +149,6 @@ export function ProductEntry({
         if (!addToCart(matches[0])) playErrorBeep()
         return
       }
-      // A scan that opens the list did not go in, and the next one will not either.
-      if (scanned) playErrorBeep()
       openList(typed)
     } catch (err) {
       toast.error((err as Error)?.message || 'Could not look that up')
@@ -146,13 +163,36 @@ export function ProductEntry({
     queue.current = queue.current.then(() => lookUp(typed, scanned))
   }
 
+  const scan = (code: string): void => {
+    // Focus first: leaving a quantity box is what saves the number typed there,
+    // and it must be saved before this scan adds one to the same line.
+    inputRef.current?.focus()
+    setQuery('')
+    handleSubmit(code, true)
+  }
+
+  /** A pause split the scan if what was typed before it and it are one product's code. */
+  const undoIfOneScan = async (code: string, typed: TypedBeforeScan): Promise<boolean> => {
+    const product = await findExact(typed.text + code).catch(() => null)
+    if (product) typed.undo()
+    return product !== null
+  }
+
   useImperativeHandle(ref, () => ({
-    scan: (code) => {
-      // Focus first: leaving a quantity box is what saves the number typed there,
-      // and it must be saved before this scan adds one to the same line.
-      inputRef.current?.focus()
-      setQuery('')
-      handleSubmit(code.trim(), true)
+    undoIfOneScan,
+    scan: (code, typed) => {
+      if (!typed) {
+        scan(code.trim())
+        return
+      }
+      // Decided before the focus moves: if those characters are the start of this
+      // code, they must not be saved as a quantity on the way.
+      queue.current = queue.current.then(async () => {
+        const oneScan = await undoIfOneScan(code, typed)
+        inputRef.current?.focus()
+        setQuery('')
+        await lookUp(oneScan ? typed.text + code : code.trim(), true)
+      })
     },
     searchList: openList
   }))
