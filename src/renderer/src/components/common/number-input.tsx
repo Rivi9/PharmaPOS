@@ -93,13 +93,22 @@ export interface QuantityStepperProps {
   size?: 'default' | 'lg'
   className?: string
   'aria-label'?: string
-  /** Typed or stepped past `max`; the value is held at max. */
+  /** Typed past `max`; the value is held at max. */
   onExceedMax?: (attempted: number) => void
 }
+
+/** A typed quantity is applied after this long without a key. */
+const TYPING_PAUSE_MS = 500
 
 /**
  * − [qty] + for the cart and stock screens. Typing is allowed in the middle box;
  * an empty or out-of-range entry snaps back to the last valid value on blur.
+ *
+ * A typed number is applied on Enter, on leaving the box, or after a pause, never
+ * key by key: the "1" of "12" is not a quantity, and the first digits of a
+ * barcode scanned into the box are not one either. The pause is for screens whose
+ * button waits for a quantity (Refund): it has to come alive while the cashier is
+ * still in the box, or their first tap on it is lost.
  */
 export function QuantityStepper({
   value,
@@ -113,11 +122,16 @@ export function QuantityStepper({
 }: QuantityStepperProps): React.JSX.Element {
   const [draft, setDraft] = React.useState(String(value))
   React.useEffect(() => setDraft(String(value)), [value])
+  const pause = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  React.useEffect(() => () => clearTimeout(pause.current), [])
 
   const clamp = (n: number): number => Math.max(min, max !== undefined ? Math.min(max, n) : n)
   const commit = (raw: string): void => {
+    clearTimeout(pause.current)
     const n = parseInt(raw, 10)
-    if (Number.isNaN(n)) {
+    // Unchanged is left alone even when it is over `max`: stock can drop after
+    // the line was added, and just passing through the box must not change it.
+    if (Number.isNaN(n) || n === value) {
       setDraft(String(value))
       return
     }
@@ -126,6 +140,11 @@ export function QuantityStepper({
     setDraft(String(next))
     if (next !== value) onChange(next)
   }
+  // The pause timer outlives the render that started it.
+  const commitRef = React.useRef(commit)
+  React.useEffect(() => {
+    commitRef.current = commit
+  })
 
   const big = size === 'lg'
   return (
@@ -151,12 +170,10 @@ export function QuantityStepper({
         value={draft}
         onValueChange={(raw) => {
           setDraft(raw)
-          const n = parseInt(raw, 10)
-          // Apply as they type so totals follow; clamping waits for blur so
-          // "1" on the way to "12" is not rejected against a max of 10.
-          if (Number.isNaN(n) || n < min) return
-          if (max !== undefined && n > max) onExceedMax?.(n)
-          onChange(max !== undefined ? Math.min(max, n) : n)
+          clearTimeout(pause.current)
+          // An emptied box or a 0 is on its way to another number; leave it.
+          if (!(parseInt(raw, 10) >= min)) return
+          pause.current = setTimeout(() => commitRef.current(raw), TYPING_PAUSE_MS)
         }}
         onBlur={(e) => commit(e.target.value)}
         onKeyDown={(e) => {
