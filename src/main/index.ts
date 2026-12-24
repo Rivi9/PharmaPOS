@@ -29,7 +29,9 @@ import { IPC_CHANNELS } from './ipc/channels'
 import { pruneDeadSessions } from './ipc/session'
 import { withPermission } from './ipc/middleware'
 import * as poleDisplay from './services/pole-display'
-import { discardPreviousDatabase, getDatabase, initializeDatabase } from './services/database'
+import { discardPreviousDatabase, getDatabase } from './services/database'
+import { handleStartupFailure, openDatabaseAtStartup } from './startup'
+import { squirrelHook } from './squirrel-command'
 
 /**
  * Squirrel.Windows runs the installed executable with a `--squirrel-*` argument
@@ -43,10 +45,8 @@ import { discardPreviousDatabase, getDatabase, initializeDatabase } from './serv
  * Returns true when this process was an installer hook and should exit.
  */
 function handleSquirrelEvent(): boolean {
-  if (process.platform !== 'win32' || process.argv.length < 2) return false
-
-  const command = process.argv[1]
-  if (!command.startsWith('--squirrel')) return false
+  const command = squirrelHook(process.argv, process.platform)
+  if (!command) return false
 
   // Update.exe lives one directory above the versioned app folder.
   const updateExe = resolve(process.execPath, '..', '..', 'Update.exe')
@@ -144,9 +144,15 @@ function createWindow(): BrowserWindow {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.whenReady().then(() => {
-  // Initialize database
-  initializeDatabase()
+app.whenReady().then(startApp).catch(handleStartupFailure)
+
+/**
+ * Everything up to and including the window. A throw in here means there is
+ * nothing to show, and is reported by `handleStartupFailure`.
+ */
+function startApp(): void {
+  // Open the database and bring its schema up to date
+  openDatabaseAtStartup()
 
   // Register IPC handlers
   registerIpcHandlers()
@@ -315,8 +321,12 @@ app.whenReady().then(() => {
     return poleDisplay.getStatus()
   })
 
-  // Initialize auto-updater
-  initializeAutoUpdater(mainWindow)
+  // Initialize auto-updater. The till sells without it, so a failure is only logged.
+  try {
+    initializeAutoUpdater(mainWindow)
+  } catch (error) {
+    logError('Could not start the auto-updater', error as Error)
+  }
 
   // Started, so a database that was just restored works.
   try {
@@ -330,7 +340,7 @@ app.whenReady().then(() => {
     // dock icon is clicked and there are no other windows open.
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
-})
+}
 
 // Quit when all windows are closed, except on macOS. There, it's common
 // for applications and their menu bar to stay active until the user quits
@@ -347,15 +357,16 @@ app.on('window-all-closed', () => {
 // If closingConfirmed is true, the window is already destroyed — just run cleanup.
 app.on('before-quit', (event) => {
   if (!isCloseConfirmed()) {
-    event.preventDefault()
     const win = mainWindowRef
     if (win && !win.isDestroyed()) {
+      event.preventDefault()
       win.show()
       win.focus()
       win.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
     } else {
-      // No window to restore — nothing we can do, allow quit
+      // No window — nobody is left to confirm, so allow the quit.
       confirmClose()
+      runShutdownCleanup()
     }
     return
   }
