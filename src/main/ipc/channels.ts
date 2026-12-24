@@ -106,6 +106,10 @@ export const IPC_CHANNELS = {
   BACKUP_RECOVERY_KEY: 'backup:recovery-key',
   BACKUP_SCHEDULER_STATUS: 'backup:scheduler-status',
 
+  // Backup - USB stick or another folder
+  BACKUP_COPY_TO_FOLDER: 'backup:copy-to-folder',
+  BACKUP_CHOOSE_RESTORE_FILE: 'backup:choose-restore-file',
+
   // Users - Management
   USER_LIST: 'user:list',
   USER_GET: 'user:get',

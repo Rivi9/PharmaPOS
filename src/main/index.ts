@@ -18,10 +18,9 @@ interface SaleData {
   change_given?: number
   currency?: string
 }
-import { initializeDatabase, migrateDatabaseOnly } from './services/database'
 import { registerIpcHandlers } from './ipc/handlers'
 import { initializeAggregationJob } from './jobs/aggregation'
-import { startBackupScheduler, stopBackupScheduler } from './services/backup/scheduler'
+import { startBackupScheduler } from './services/backup/scheduler'
 import { confirmClose, isCloseConfirmed, runShutdownCleanup } from './shutdown'
 import { initializeErrorTracking, setupGlobalErrorHandlers } from './services/logging/error-handler'
 import { logInfo, logError } from './services/logging/logger'
@@ -30,16 +29,16 @@ import { IPC_CHANNELS } from './ipc/channels'
 import { pruneDeadSessions } from './ipc/session'
 import { withPermission } from './ipc/middleware'
 import * as poleDisplay from './services/pole-display'
-import { getDatabase } from './services/database'
+import { discardPreviousDatabase, getDatabase, initializeDatabase } from './services/database'
 
 /**
  * Squirrel.Windows runs the installed executable with a `--squirrel-*` argument
- * at install, update and uninstall. Those runs must not open a window, and they
- * are the right moment to bring the database schema up to date — so the first
- * time the pharmacy opens the new version, the migration has already happened.
+ * at install, update and uninstall. Those runs must not open a window, or the
+ * app would briefly launch in full during every install and update.
  *
- * Nothing handled these before, so the app briefly launched a full window during
- * every install and update.
+ * They must not touch the database either. `--squirrel-updated` runs while the
+ * old version is still open and selling; upgrading the schema there changed it
+ * underneath that version. The upgrade happens at the first real launch instead.
  *
  * Returns true when this process was an installer hook and should exit.
  */
@@ -63,18 +62,10 @@ function handleSquirrelEvent(): boolean {
   switch (command) {
     case '--squirrel-install':
     case '--squirrel-updated':
-      // Migrate first: a failure here must not stop the install, because the
-      // startup path re-checks and will surface the error to the operator.
-      try {
-        migrateDatabaseOnly()
-      } catch (error) {
-        logError('Install-time database migration failed', error as Error)
-      }
       runUpdate(['--createShortcut', exeName])
       break
 
     case '--squirrel-uninstall':
-      // Never migrate on the way out.
       runUpdate(['--removeShortcut', exeName])
       break
 
@@ -220,10 +211,11 @@ app.whenReady().then(() => {
 
   // Used after a database restore. app.exit() bypasses `before-quit`, so the
   // End-Shift guard cannot trap us here — the database has already been closed
-  // and swapped by restoreBackup(), and continuing to run would be unsafe.
+  // and swapped by restoreBackup(), and continuing to run would be unsafe. It
+  // bypasses the cleanup too, so that is called directly.
   ipcMain.on(IPC_CHANNELS.APP_RELAUNCH, () => {
     confirmClose()
-    stopBackupScheduler()
+    runShutdownCleanup()
     app.relaunch()
     app.exit(0)
   })
@@ -325,6 +317,13 @@ app.whenReady().then(() => {
 
   // Initialize auto-updater
   initializeAutoUpdater(mainWindow)
+
+  // Started, so a database that was just restored works.
+  try {
+    discardPreviousDatabase()
+  } catch (error) {
+    logError('Could not remove the previous database', error as Error)
+  }
 
   app.on('activate', function () {
     // On macOS it's common to re-create a window in the app when the

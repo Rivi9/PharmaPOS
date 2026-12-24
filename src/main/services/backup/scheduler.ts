@@ -4,15 +4,15 @@ import path from 'path'
 import { getDatabase } from '../database'
 import { createBackup, getBackupDir } from './database-backup'
 import { uploadBackupToDrive, readDriveToken, initializeDrive } from './google-drive'
+import { isRecoveryKeyReplaced } from './recovery-key'
+import { isBackupMissed, type BackupSchedule } from '../../../shared/backup-schedule'
 import { logError, logInfo, logWarning } from '../logging/logger'
 
 let scheduledJob: schedule.Job | null = null
+let catchUpTimer: NodeJS.Timeout | null = null
 
-const FREQUENCY_MS: Record<string, number> = {
-  daily: 24 * 60 * 60 * 1000,
-  weekly: 7 * 24 * 60 * 60 * 1000,
-  monthly: 30 * 24 * 60 * 60 * 1000
-}
+/** How often a running till checks whether a scheduled backup was missed. */
+const CATCH_UP_INTERVAL_MS = 60 * 60 * 1000
 
 function readSetting(key: string): string | undefined {
   const row = getDatabase().prepare('SELECT value FROM settings WHERE key = ?').get(key) as
@@ -36,7 +36,7 @@ function backupsEnabled(): boolean {
   return readSetting('backup_enabled') !== '0'
 }
 
-function scheduleConfig(): { frequency: string; backupTime: string; cron: string } {
+function scheduleConfig(): BackupSchedule & { cron: string } {
   const frequency = readSetting('backup_frequency') || 'daily'
   const backupTime = readSetting('backup_time') || '02:00'
   const [hour, minute] = backupTime.split(':').map(Number)
@@ -50,7 +50,7 @@ function scheduleConfig(): { frequency: string; backupTime: string; cron: string
         ? `${m} ${h} 1 * *`
         : `${m} ${h} * * *`
 
-  return { frequency, backupTime, cron }
+  return { frequency, hour: h, minute: m, cron }
 }
 
 /**
@@ -63,45 +63,46 @@ export function startBackupScheduler(): void {
     return
   }
 
-  const { frequency, backupTime, cron } = scheduleConfig()
+  const { frequency, hour, minute, cron } = scheduleConfig()
 
-  if (scheduledJob) scheduledJob.cancel()
+  stopBackupScheduler()
 
-  scheduledJob = schedule.scheduleJob(cron, async () => {
+  scheduledJob = schedule.scheduleJob(cron, () => {
     logInfo('Running scheduled backup')
-    try {
-      await performScheduledBackup()
-    } catch (error) {
-      logError('Scheduled backup failed', error as Error)
-      writeSetting('last_backup_error', (error as Error).message)
-    }
+    void performScheduledBackup()
   })
 
-  logInfo('Backup scheduler started', { frequency, backupTime })
-  void runCatchUpIfMissed(frequency)
+  // Again every hour, not only at launch: a till that slept through 02:00, or
+  // whose backup failed, would otherwise wait for the next restart.
+  catchUpTimer = setInterval(runCatchUpIfMissed, CATCH_UP_INTERVAL_MS)
+
+  logInfo('Backup scheduler started', { frequency, hour, minute })
+  runCatchUpIfMissed()
 }
 
 /**
  * A POS is usually powered off at 02:00, and node-schedule has no missed-run
  * catch-up — so without this a shop that closes at night would never be backed up.
  */
-async function runCatchUpIfMissed(frequency: string): Promise<void> {
-  const last = readSetting('last_backup_time')
-  const interval = FREQUENCY_MS[frequency] ?? FREQUENCY_MS.daily
-  if (last && Date.now() - new Date(last).getTime() < interval) return
-
-  logWarning('No recent backup found — running catch-up backup now', {
-    lastBackup: last ?? 'never'
-  })
+function runCatchUpIfMissed(): void {
   try {
-    await performScheduledBackup()
+    const last = readSetting('last_backup_time')
+    if (!isBackupMissed(last, scheduleConfig())) return
+
+    logWarning('No recent backup found — running catch-up backup now', {
+      lastBackup: last ?? 'never'
+    })
+    void performScheduledBackup()
   } catch (error) {
-    logError('Catch-up backup failed', error as Error)
-    writeSetting('last_backup_error', (error as Error).message)
+    logError('Could not check for a missed backup', error as Error)
   }
 }
 
 export function stopBackupScheduler(): void {
+  if (catchUpTimer) {
+    clearInterval(catchUpTimer)
+    catchUpTimer = null
+  }
   if (scheduledJob) {
     scheduledJob.cancel()
     scheduledJob = null
@@ -109,14 +110,42 @@ export function stopBackupScheduler(): void {
   }
 }
 
-async function performScheduledBackup(): Promise<void> {
-  const backupPath = await createBackup(readSetting('backup_password'))
-  logInfo('Local backup created', { path: backupPath })
+/**
+ * Take a backup and record how it went, for Settings and the header warning.
+ * Manual backups go through here too: they are just as good a backup, and used
+ * to leave "Last backup" unchanged.
+ */
+export async function createRecordedBackup(password?: string): Promise<string> {
+  try {
+    const backupPath = await createBackup(password)
+    writeSetting('last_backup_time', new Date().toISOString())
+    writeSetting('last_backup_error', '')
+    return backupPath
+  } catch (error) {
+    try {
+      writeSetting('last_backup_error', (error as Error).message)
+    } catch {
+      /* a database too damaged to back up may not take the note either */
+    }
+    throw error
+  }
+}
 
-  // Record success regardless of Drive — previously this only ran on the Drive
-  // path, so lastBackup stayed null for every local-only install.
-  writeSetting('last_backup_time', new Date().toISOString())
-  writeSetting('last_backup_error', '')
+let inProgress: Promise<void> | null = null
+
+/** Never rejects. The hourly check and the scheduled run can meet; one backup is enough. */
+function performScheduledBackup(): Promise<void> {
+  inProgress ??= runScheduledBackup()
+    .catch((error) => logError('Automatic backup failed', error as Error))
+    .finally(() => {
+      inProgress = null
+    })
+  return inProgress
+}
+
+async function runScheduledBackup(): Promise<void> {
+  const backupPath = await createRecordedBackup(readSetting('backup_password'))
+  logInfo('Local backup created', { path: backupPath })
 
   // Read through readDriveToken: the credential is DPAPI-wrapped now, and a
   // token restored from another machine's backup cannot be decrypted here.
@@ -176,13 +205,16 @@ export function getBackupStatus(): {
   lastBackup: string | null
   lastError: string | null
   nextRun: string | null
+  /** A new recovery key was made and nobody has been shown it yet. */
+  recoveryKeyReplaced: boolean
 } {
   return {
     enabled: backupsEnabled(),
     running: scheduledJob !== null,
     lastBackup: readSetting('last_backup_time') || null,
     lastError: readSetting('last_backup_error') || null,
-    nextRun: scheduledJob?.nextInvocation()?.toISOString() || null
+    nextRun: scheduledJob?.nextInvocation()?.toISOString() || null,
+    recoveryKeyReplaced: isRecoveryKeyReplaced()
   }
 }
 
