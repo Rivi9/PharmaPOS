@@ -155,6 +155,21 @@ test.describe('cash tender', () => {
     expect(sale.change_given).toBe(4980)
   })
 
+  test('a shop with no printer is not told about a drawer after every sale', async () => {
+    const { page } = ctx
+    const p = seedProduct(ctx.dbPath, { unitPrice: 20, quantity: 50 })
+    expect(await page.evaluate(() => window.electron.printer.openDrawer())).toMatchObject({
+      success: false,
+      notConfigured: true
+    })
+    await ringUp(page, p.barcode, p.name)
+    await page.locator('#cash-received').fill('20')
+    await dialog(page).getByRole('button', { name: 'Complete Sale' }).click()
+    await expect.poll(salesCount).toBe(1)
+    await page.waitForTimeout(700)
+    await expect(page.getByText('The cash drawer did not open')).toHaveCount(0)
+  })
+
   test('the cashier is told when the drawer does not open', async () => {
     const { page } = ctx
     const p = seedProduct(ctx.dbPath, { unitPrice: 20, quantity: 50 })
