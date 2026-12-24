@@ -1,4 +1,4 @@
-import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
+import { Area, AreaChart, CartesianGrid, ReferenceLine, XAxis, YAxis } from 'recharts'
 import { LineChart as LineChartIcon } from 'lucide-react'
 import {
   Card,
@@ -25,7 +25,8 @@ import {
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import type { DailySalesMetric } from '@renderer/types/analytics'
-import { compactMoney, moneyTooltipFormatter, parseLocalDate } from './chart-helpers'
+import { formatDisplayDate } from '../../../../shared/dates'
+import { compactMoney, moneyTooltipFormatter } from './chart-helpers'
 
 interface SalesTrendChartProps {
   data: DailySalesMetric[]
@@ -40,27 +41,29 @@ const chartConfig = {
 export function SalesTrendChart({ data, isLoading }: SalesTrendChartProps): React.JSX.Element {
   const sym = useSettingsStore((s) => s.settings.currency_symbol) || 'Rs.'
 
-  // Dates are local calendar days ('YYYY-MM-DD'); parse them as such so the axis
-  // label is not shifted a day by a UTC parse.
   const chartData = data.map((d) => ({
-    date: (parseLocalDate(d.date) ?? new Date(d.date)).toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric'
-    }),
+    date: formatDisplayDate(d.date),
     sales: d.total_sales,
     profit: d.total_profit
   }))
+  // Every day of the week is in the data, sold or not, so "nothing to show" is a
+  // week of zeros rather than an empty list.
+  const isEmpty = data.every((d) => d.transaction_count === 0 && d.total_sales === 0)
+  const belowZero = chartData.some((d) => d.sales < 0 || d.profit < 0)
 
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-lg font-semibold">Sales Trend</CardTitle>
-        <CardDescription>Daily net sales (excl. VAT) and profit over the past week</CardDescription>
+        <CardDescription>
+          Daily net sales (excl. VAT) and profit over the last 7 days, refunds on the day they were
+          paid
+        </CardDescription>
       </CardHeader>
       <CardContent>
         {isLoading ? (
           <Skeleton className="h-[300px] w-full rounded-xl" />
-        ) : chartData.length === 0 ? (
+        ) : isEmpty ? (
           <Empty className="h-[300px] border p-6">
             <EmptyHeader>
               <EmptyMedia variant="icon">
@@ -68,7 +71,7 @@ export function SalesTrendChart({ data, isLoading }: SalesTrendChartProps): Reac
               </EmptyMedia>
               <EmptyTitle>No sales yet</EmptyTitle>
               <EmptyDescription>
-                Completed sales from the past week will appear here.
+                Completed sales from the last 7 days will appear here.
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -93,6 +96,8 @@ export function SalesTrendChart({ data, isLoading }: SalesTrendChartProps): Reac
                 tickMargin={10}
                 minTickGap={16}
                 tick={{ fontSize: 13 }}
+                // Seven days never span more than a new year; the tooltip has it.
+                tickFormatter={(day: string) => day.replace(/ \d{4}$/, '')}
               />
               <YAxis
                 tickLine={false}
@@ -102,6 +107,8 @@ export function SalesTrendChart({ data, isLoading }: SalesTrendChartProps): Reac
                 tick={{ fontSize: 13 }}
                 tickFormatter={(value: number) => compactMoney(value, sym)}
               />
+              {/* A day that paid back more than it took dips below this. */}
+              {belowZero && <ReferenceLine y={0} stroke="var(--muted-foreground)" />}
               <ChartTooltip
                 cursor={false}
                 content={
