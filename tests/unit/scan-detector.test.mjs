@@ -177,6 +177,37 @@ for (const pause of [20, 100]) {
   check('Backspace ends a run', t.type(['Backspace', '3', 'Enter'], 20), 'psp')
 }
 
+console.log('\nA pause inside the first keys')
+{
+  const detector = new ScanDetector()
+  let now = 0
+  const send = (text, gap, pause = 0) => {
+    now += pause
+    let verdict
+    for (const key of text) verdict = detector.key(key, (now += gap))
+    return verdict
+  }
+  send('479', 3)
+  const split = send([...'0012', 'Enter'], 3, 100)
+  check('the scan says what came just before it', split, {
+    kind: 'scan',
+    code: '0012',
+    previous: '479'
+  })
+  send('4', 3, 1000)
+  send('79', 3, 100)
+  const twice = send([...'0012', 'Enter'], 3, 100)
+  check('across more than one pause', twice.previous, '479')
+  send('12', 120, 1000)
+  const typed = send([...'4790012', 'Enter'], 3, 120)
+  check('typed keys are reported too; only the caller can tell', typed.previous, '12')
+  send('12', 120, 1000)
+  const later = send([...'4790012', 'Enter'], 3, 600)
+  check('but not after a real pause', later.previous, '')
+  const next = send([...'4790014', 'Enter'], 3, 20)
+  check('and one scan is never the start of the next', next.previous, '')
+}
+
 fs.rmSync(work, { recursive: true, force: true })
 
 console.log(`\n${pass}/${pass + failures.length} passed`)

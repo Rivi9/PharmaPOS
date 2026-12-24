@@ -99,7 +99,9 @@ export function CashNumpad({
 
       const verdict = detector.key(e.key, e.timeStamp)
       if (verdict.kind === 'start') {
-        valueBefore = valueRef.current
+        // Digits just before a scan may be its first ones, after a pause. An amount
+        // that has to be keyed again is safer than one with a barcode in it.
+        if (!verdict.joined) valueBefore = valueRef.current
         undone = false
       }
       if (verdict.kind === 'capture' || verdict.kind === 'scan') {

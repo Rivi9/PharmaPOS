@@ -487,6 +487,66 @@ test.describe('the till by hand', () => {
     await expectCart([[PANADOL.name, 1]])
   })
 
+  /** A wireless scanner or a busy till: the code stops for a moment, then goes on. */
+  const splitScan = async (code: string, after: number, pause: number): Promise<void> => {
+    await page.keyboard.type(code.slice(0, after), { delay: 3 })
+    await page.waitForTimeout(pause)
+    await scanBarcode(page, code.slice(after))
+  }
+
+  for (const [after, pause] of [
+    [1, 80],
+    [3, 80],
+    [3, 180]
+  ]) {
+    test(`a scan that pauses ${pause} ms after ${after} keys is still one scan`, async () => {
+      await splitScan(PANADOL.code, after, pause)
+      await expectCart([[PANADOL.name, 1]])
+      await expect(scanBox()).toHaveValue('')
+
+      // In a quantity box the first keys must not stay behind as a quantity.
+      await quantityBox(PANADOL.name).click()
+      await splitScan(AMOX.code, after, pause)
+      await splitScan(CETIRIZINE.code, after, pause)
+      await expectCart([
+        [PANADOL.name, 1],
+        [AMOX.name, 1],
+        [CETIRIZINE.name, 1]
+      ])
+      await quantityBox(PANADOL.name).click()
+      await splitScan(PANADOL.code, after, pause)
+      await expectCart([
+        [PANADOL.name, 2],
+        [AMOX.name, 1],
+        [CETIRIZINE.name, 1]
+      ])
+    })
+  }
+
+  test('a quantity typed just before a scan is kept', async () => {
+    await scanBarcode(page, PANADOL.code)
+    await quantityBox(PANADOL.name).click()
+    await page.keyboard.press('Backspace')
+    await typeByHand('12', 120)
+    await page.waitForTimeout(120)
+    await scanBarcode(page, AMOX.code)
+    await expectCart([
+      [PANADOL.name, 12],
+      [AMOX.name, 1]
+    ])
+  })
+
+  test('a scan that pauses leaves the cash amount alone', async () => {
+    await scanBarcode(page, PANADOL.code)
+    await button(/^Pay /).click()
+    for (const field of [false, true]) {
+      if (field) await page.locator('#cash-received').click()
+      await splitScan(CETIRIZINE.code, 3, 80)
+      await expect(page.getByText(IGNORED)).toBeVisible()
+      await expect(page.locator('#cash-received')).toHaveValue('')
+    }
+  })
+
   test('a scanner that adds or drops a leading zero still finds the product', async () => {
     await scanBarcode(page, `0${PANADOL.code}`)
     await expectCart([[PANADOL.name, 1]])
