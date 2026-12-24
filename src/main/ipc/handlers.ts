@@ -1,7 +1,7 @@
-import { ipcMain } from 'electron'
+import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { getDatabase, generateId } from '../services/database'
 import { IPC_CHANNELS } from './channels'
-import { setSession, clearSession, getSessionUser } from './session'
+import { setSession, clearSession, getSessionUser, requireSessionUser } from './session'
 import { withPermission, actingUserId } from './middleware'
 import bcrypt from 'bcryptjs'
 import { logAudit } from '../services/audit'
@@ -52,6 +52,23 @@ function toSafeUser(user: UserRow): Omit<UserRow, 'password_hash' | 'pin_code'> 
     pin_set: Boolean(user.pin_code)
   }
 }
+
+/**
+ * Readable before anyone signs in. The login and setup screens show none of
+ * these, but the renderer loads its settings once, at start-up, and keeps them:
+ * leave out the VAT rate and the till works out 0% VAT until Settings is opened.
+ * None of it is secret: it is on every receipt, or on the till's own screen.
+ */
+const STARTUP_SETTINGS: readonly string[] = [
+  'business_name',
+  'business_address',
+  'business_phone',
+  'vat_rate',
+  'currency_symbol',
+  'receipt_footer',
+  'card_payment_enabled',
+  'printer_width'
+]
 
 export function registerIpcHandlers(): void {
   // Register POS handlers
@@ -324,15 +341,6 @@ export function registerIpcHandlers(): void {
     }
   )
 
-  // Get settings
-  ipcMain.handle(IPC_CHANNELS.SETTINGS_GET, (_, key: string) => {
-    const db = getDatabase()
-    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-      | { value: string | null }
-      | undefined
-    return row?.value || null
-  })
-
   /**
    * Settings writes are permission-gated and whitelisted.
    *
@@ -341,14 +349,7 @@ export function registerIpcHandlers(): void {
    * because the live cart reads the value.
    */
   const WRITABLE_SETTINGS = new Set([
-    'business_name',
-    'business_address',
-    'business_phone',
-    'vat_rate',
-    'currency_symbol',
-    'receipt_footer',
-    'card_payment_enabled',
-    'printer_width',
+    ...STARTUP_SETTINGS,
     'display_port',
     'display_baud_rate',
     'backup_enabled',
@@ -399,14 +400,39 @@ export function registerIpcHandlers(): void {
     ).run(key, value, value)
   }
 
+  /**
+   * The settings a renderer may read: the start-up set for anyone, the rest of
+   * the settable ones once signed in, and nothing else ever.
+   *
+   * Both read channels used to answer anyone with any row, and the table also
+   * holds the protected backup key and the Drive token. This is a list of what
+   * may be read, not of what may not, so a secret added later stays in the main
+   * process without anyone having to remember it here.
+   */
+  const canReadSetting = (event: IpcMainInvokeEvent, key: string): boolean =>
+    STARTUP_SETTINGS.includes(key) || (getSessionUser(event) !== null && WRITABLE_SETTINGS.has(key))
+
+  // Get one setting
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_GET, (event, key: string) => {
+    if (!canReadSetting(event, key)) {
+      requireSessionUser(event)
+      throw new Error(`"${key}" cannot be read`)
+    }
+    const row = getDatabase().prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+      | { value: string | null }
+      | undefined
+    return row?.value || null
+  })
+
   // Get all settings
-  ipcMain.handle(IPC_CHANNELS.SETTINGS_GET_ALL, () => {
-    const db = getDatabase()
-    const rows = db.prepare('SELECT key, value FROM settings').all() as {
+  ipcMain.handle(IPC_CHANNELS.SETTINGS_GET_ALL, (event) => {
+    const rows = getDatabase().prepare('SELECT key, value FROM settings').all() as {
       key: string
       value: string | null
     }[]
-    return Object.fromEntries(rows.map((r) => [r.key, r.value]))
+    return Object.fromEntries(
+      rows.filter((r) => canReadSetting(event, r.key)).map((r) => [r.key, r.value])
+    )
   })
 
   // Start shift.
