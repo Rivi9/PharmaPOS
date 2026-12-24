@@ -136,14 +136,13 @@ test.describe('payment dialog starts blank for every sale', () => {
 })
 
 test.describe('cash tender', () => {
-  test('a barcode scanned into the cash field is refused; a big note is not', async () => {
+  test('a barcode-sized amount is refused; a big note is not', async () => {
     const { page } = ctx
     const p = seedProduct(ctx.dbPath, { unitPrice: 20, quantity: 50 })
     await ringUp(page, p.barcode, p.name)
 
-    await page.locator('#cash-received').click()
-    await scanBarcode(page, '8901234567890')
-    await expect(page.locator('#cash-received')).toHaveValue('8901234567890')
+    // Typed, not scanned: the till may stop a scan before it gets here.
+    await page.locator('#cash-received').fill('8901234567890')
     await dialog(page).getByRole('button', { name: 'Complete Sale' }).click()
     await expect(dialog(page).getByRole('alert')).toContainText(/far more than the total/)
     expect(salesCount()).toBe(0)
