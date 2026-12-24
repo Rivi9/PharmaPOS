@@ -15,7 +15,7 @@ import { registerSetupHandlers } from './setup-handlers'
 import { registerUpdateHandlers } from './update-handlers'
 import { registerAuditHandlers } from './audit-handlers'
 import { registerCustomerHandlers } from './customer-handlers'
-import { computeShiftExpectedCash } from '../services/sales'
+import { closeShift, listOpenShifts } from '../services/shifts'
 import { getUserById, assertPasswordStrength } from '../services/users/user-management'
 import {
   ATTEMPTS_BEFORE_LOCK,
@@ -483,100 +483,31 @@ export function registerIpcHandlers(): void {
     })
   })
 
-  // End shift.
-  // Previously any renderer could close any shift: the handler took `shiftId`
-  // verbatim, had no permission check, no ownership check and no status check,
-  // so `endShift({shiftId: <someone else's>, closingCash: 0})` closed another
-  // cashier's shift and rewrote their cash figure — and re-closing an already
-  // reconciled shift silently overwrote `closing_cash` and `ended_at` again.
-  // It also returned `{success:true}` when `shiftId` matched nothing at all.
+  // End shift. The rules (whose shift, what is audited) are closeShift's.
   ipcMain.handle(IPC_CHANNELS.SHIFT_END, (event, { shiftId, closingCash, notes }) => {
-    return withPermission(event, 'shifts:manage', () => {
-      const db = getDatabase()
-      const actor = actingUserId(event)
+    return withPermission(event, 'shifts:manage', () => ({
+      success: true,
+      ...closeShift({ shiftId, closingCash, notes, actorId: actingUserId(event) })
+    }))
+  })
 
-      const closing = Number(closingCash)
-      if (!Number.isFinite(closing) || closing < 0) {
-        throw new Error('Enter the counted cash before closing the shift')
-      }
+  // Every open shift, and closing one that somebody else left open. Managers and
+  // administrators only — see assertMayCloseForOthers for the choice of check.
+  ipcMain.handle(IPC_CHANNELS.SHIFT_LIST_OPEN, (event) => {
+    return withPermission(event, 'shifts:manage', () => listOpenShifts(actingUserId(event)))
+  })
 
-      const shift = db
-        .prepare(
-          `
-        SELECT s.id, s.user_id, s.opening_cash, s.status, u.full_name as user_name
-        FROM shifts s
-        JOIN users u ON s.user_id = u.id
-        WHERE s.id = ?
-      `
-        )
-        .get(shiftId) as
-        | {
-            id: string
-            user_id: string
-            opening_cash: number
-            status: string
-            user_name: string
-          }
-        | undefined
-
-      if (!shift) throw new Error('That shift no longer exists')
-      if (shift.status !== 'active') throw new Error('That shift has already been closed')
-
-      // A manager may close someone else's shift (they hold the drawer key);
-      // a cashier may only close their own.
-      if (shift.user_id !== actor) {
-        const actorUser = getUserById(actor)
-        const role = actorUser?.role as 'admin' | 'manager' | 'cashier' | undefined
-        if (!role || role === 'cashier') {
-          throw new Error('You can only close your own shift')
-        }
-      }
-
-      const openingCash = shift.opening_cash ?? 0
-      const expectedCash = computeShiftExpectedCash(shiftId, openingCash)
-      const cashDifference = round2(closing - expectedCash)
-
-      const result = db
-        .prepare(
-          `
-      UPDATE shifts
-      SET ended_at = datetime('now'), closing_cash = ?, notes = ?, status = 'closed'
-      WHERE id = ? AND status = 'active'
-    `
-        )
-        .run(round2(closing), notes || null, shiftId)
-
-      // Lost the race with another close — say so rather than reporting success.
-      if (result.changes === 0) throw new Error('That shift has already been closed')
-
-      const cashDetails = {
-        opening_cash: openingCash,
-        expected_cash: expectedCash,
-        closing_cash: closingCash,
-        cash_difference: cashDifference,
-        notes: notes || null
-      }
-
-      logAudit({
-        userId: shift.user_id,
-        userName: shift.user_name,
-        action: 'SHIFT_ENDED',
-        entityType: 'shift',
-        entityId: shiftId,
-        details: cashDetails
+  ipcMain.handle(IPC_CHANNELS.SHIFT_CLOSE_FOR_USER, (event, { shiftId, closingCash, reason }) => {
+    return withPermission(event, 'shifts:manage', () => ({
+      success: true,
+      ...closeShift({
+        shiftId,
+        closingCash,
+        notes: reason,
+        actorId: actingUserId(event),
+        othersOnly: true
       })
-
-      logAudit({
-        userId: shift.user_id,
-        userName: shift.user_name,
-        action: 'USER_LOGOUT',
-        entityType: 'user',
-        entityId: shift.user_id,
-        details: { shift_id: shiftId, ...cashDetails }
-      })
-
-      return { success: true, expectedCash, cashDifference }
-    })
+    }))
   })
 
   // The caller's own active shift. The userId argument is ignored — it let one

@@ -6,6 +6,7 @@ import type {
   SaleListRow,
   SalesPageQuery
 } from '../shared/sales-history'
+import type { OpenShift } from '../shared/shifts'
 
 const electronAPI = {
   // Auth
@@ -304,7 +305,15 @@ const electronAPI = {
     recordCashMovement: (params: { type: 'in' | 'out'; amount: number; reason: string }) =>
       ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENT, params),
     cashMovements: (shiftId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENTS, shiftId)
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENTS, shiftId),
+    // Managers and administrators only; both reject for a cashier.
+    listOpen: (): Promise<OpenShift[]> => ipcRenderer.invoke(IPC_CHANNELS.SHIFT_LIST_OPEN),
+    closeForUser: (params: {
+      shiftId: string
+      closingCash: number
+      reason: string
+    }): Promise<{ success: true; expectedCash: number; cashDifference: number }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CLOSE_FOR_USER, params)
   },
 
   // Pole Display (serial COM port)
