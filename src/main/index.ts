@@ -32,6 +32,8 @@ import * as poleDisplay from './services/pole-display'
 import { discardPreviousDatabase, getDatabase } from './services/database'
 import { handleStartupFailure, openDatabaseAtStartup } from './startup'
 import { squirrelHook } from './squirrel-command'
+import { applyAppMenu } from './app-menu'
+import { guardRenderer, type RendererGuard } from './renderer-guard'
 
 /**
  * Squirrel.Windows runs the installed executable with a `--squirrel-*` argument
@@ -98,6 +100,7 @@ setupGlobalErrorHandlers()
 // The close-confirmed flag lives in ./shutdown so the updater can release it
 // too — see the comment there.
 let mainWindowRef: BrowserWindow | null = null
+let rendererGuard: RendererGuard | null = null
 
 // Log app start
 logInfo('Application starting', {
@@ -117,7 +120,8 @@ function createWindow(): BrowserWindow {
     ...(process.platform === 'linux' ? { icon: join(__dirname, '../../resources/icon.png') } : {}),
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
-      sandbox: false
+      sandbox: false,
+      devTools: !app.isPackaged
     }
   })
 
@@ -151,6 +155,8 @@ app.whenReady().then(startApp).catch(handleStartupFailure)
  * nothing to show, and is reported by `handleStartupFailure`.
  */
 function startApp(): void {
+  applyAppMenu()
+
   // Open the database and bring its schema up to date
   openDatabaseAtStartup()
 
@@ -187,6 +193,8 @@ function startApp(): void {
 
   const mainWindow = createWindow()
   mainWindowRef = mainWindow
+  const guard = guardRenderer(mainWindow)
+  rendererGuard = guard
 
   // Second launch attempt — bring the running till forward instead of starting
   // a rival process. Without this the operator sees nothing happen and taps again.
@@ -204,10 +212,17 @@ function startApp(): void {
   // The renderer sends APP_CONFIRM_CLOSE when the user completes End Shift
   // (or when there is no active shift). Only then do we allow the app to exit.
   mainWindow.on('close', (event) => {
-    if (!isCloseConfirmed()) {
-      event.preventDefault()
-      mainWindow.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
+    if (isCloseConfirmed()) return
+    event.preventDefault()
+    if (guard.isUnreachable()) {
+      // Nobody is left to confirm. The shift stays open for the next launch.
+      logInfo('Closing a window that no longer responds')
+      confirmClose()
+      mainWindow.destroy()
+      return
     }
+    mainWindow.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
+    guard.probe()
   })
 
   ipcMain.on(IPC_CHANNELS.APP_CONFIRM_CLOSE, () => {
@@ -358,13 +373,13 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (event) => {
   if (!isCloseConfirmed()) {
     const win = mainWindowRef
-    if (win && !win.isDestroyed()) {
+    if (win && !win.isDestroyed() && !rendererGuard?.isUnreachable()) {
       event.preventDefault()
       win.show()
       win.focus()
       win.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
     } else {
-      // No window — nobody is left to confirm, so allow the quit.
+      // No window, or a dead one — nobody is left to confirm, so allow the quit.
       confirmClose()
       runShutdownCleanup()
     }
