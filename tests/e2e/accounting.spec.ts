@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test'
 import { DatabaseSync } from 'node:sqlite'
 import { launchApp, ipc, type LaunchedApp } from './helpers/app'
 import { bootToPos, completeSetup, login, startShift } from './helpers/flows'
-import { seedProduct, query, type SeededProduct } from './helpers/seed'
+import { seedProduct, query, tillVat, type SeededProduct } from './helpers/seed'
 import { localDateString, localDateOffset } from '../../src/shared/dates'
 
 let ctx: LaunchedApp
@@ -65,8 +65,7 @@ async function sell(
       discount_amount: discount,
       discount_type: discount > 0 ? 'fixed' : null,
       discount_value: discount,
-      // Deliberately wrong: the server computes VAT itself.
-      tax_amount: 0,
+      tax_amount: tillVat(ctx.dbPath, [subtotal], discount),
       total,
       payment_method: method,
       cash_received: method === 'cash' ? total : 0,

@@ -4,6 +4,7 @@
 // ships with the runtime, needs no rebuild, and is enough for fixtures.
 import { DatabaseSync } from 'node:sqlite'
 import bcrypt from 'bcryptjs'
+import { basketLineTax } from '../../../src/shared/money'
 
 export interface SeededProduct {
   productId: string
@@ -173,4 +174,13 @@ export function query<T = Record<string, unknown>>(
   } finally {
     db.close()
   }
+}
+
+/** The VAT the till sends for these lines, at the rate now in settings; a sale with any other is refused. */
+export function tillVat(dbPath: string, lineTotals: number[], discount = 0): number {
+  const [row] = query<{ value: string }>(
+    dbPath,
+    "SELECT value FROM settings WHERE key = 'vat_rate'"
+  )
+  return basketLineTax(lineTotals, discount, parseFloat(row?.value ?? '0') || 0).tax
 }
