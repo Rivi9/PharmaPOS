@@ -11,6 +11,8 @@ import {
   deleteCustomer,
   eraseCustomer,
   findCheckoutCustomer,
+  findRemovedByPhone,
+  restoreCustomer,
   getAllCustomerStats,
   customerStatsFor,
   type CustomerData,
@@ -26,6 +28,8 @@ interface CustomerDto {
   address: string | null
   notes: string | null
   created_at: string
+  /** Removed (deactivated); only listed when asked for. */
+  removed: boolean
   visits?: number
   total_spent?: number
   last_visit?: string | null
@@ -41,6 +45,7 @@ function mapCustomer(c: Customer, stats?: CustomerStats): CustomerDto {
     address: c.address ?? null,
     notes: c.notes ?? null,
     created_at: c.createdAt,
+    removed: c.isActive !== 1,
     ...(stats && {
       visits: stats.visits,
       total_spent: stats.totalSpent,
@@ -55,10 +60,35 @@ export function registerCustomerHandlers(): void {
   // addresses, and used to answer any renderer with no session at all.
   // With visits / spend / last visit, so the list and the detail panel show
   // what the linked sales add up to.
-  ipcMain.handle(IPC_CHANNELS.CUSTOMER_LIST, (event, search?: string) => {
-    return withPermission(event, 'sales:create', () => {
+  // Removed customers are shown only to whoever may remove, and so restore, them.
+  ipcMain.handle(IPC_CHANNELS.CUSTOMER_LIST, (event, search?: string, includeRemoved?: boolean) => {
+    const permission = includeRemoved ? 'customers:delete' : 'sales:create'
+    return withPermission(event, permission, () => {
       const stats = getAllCustomerStats()
-      return listCustomers(search).map((c) => mapCustomer(c, customerStatsFor(stats, c.id)))
+      return listCustomers(search, !!includeRemoved).map((c) =>
+        mapCustomer(c, customerStatsFor(stats, c.id))
+      )
+    })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.CUSTOMER_REMOVED_BY_PHONE, (event, phone: string) => {
+    return withPermission(event, 'customers:delete', () => {
+      const c = findRemovedByPhone(phone)
+      return c ? mapCustomer(c) : null
+    })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.CUSTOMER_RESTORE, (event, { id }: { id: string }) => {
+    return withPermission(event, 'customers:delete', () => {
+      const restored = restoreCustomer(id)
+      logAudit({
+        userId: actingUserId(event),
+        action: 'CUSTOMER_UPDATED',
+        entityType: 'customer',
+        entityId: id,
+        details: { restored: true }
+      })
+      return mapCustomer(restored, customerStatsFor(getAllCustomerStats(), id))
     })
   })
 
@@ -135,16 +165,14 @@ export function registerCustomerHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.CUSTOMER_ERASE, (_event, { id }: { id: string }) => {
     return withPermission(_event, 'customers:erase', () => {
-      // Logged before the erase so the entry can still name who was removed;
-      // afterwards there is deliberately nothing left to identify them by.
-      const target = getCustomer(id)
       const result = eraseCustomer(id)
       logAudit({
         userId: actingUserId(_event),
         action: 'CUSTOMER_ERASED',
         entityType: 'customer',
         entityId: id,
-        details: { name: target?.name, salesScrubbed: result.salesScrubbed }
+        // No name: the audit log is append-only and would outlive the erasure.
+        details: { salesScrubbed: result.salesScrubbed }
       })
       return { success: true, ...result }
     })
