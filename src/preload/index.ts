@@ -254,7 +254,10 @@ const electronAPI = {
     printReceipt: (data: unknown) => ipcRenderer.invoke(IPC_CHANNELS.PRINTER_PRINT_RECEIPT, data),
     printShiftReport: (data: unknown) =>
       ipcRenderer.invoke(IPC_CHANNELS.PRINTER_PRINT_SHIFT_REPORT, data),
-    openDrawer: () => ipcRenderer.invoke(IPC_CHANNELS.PRINTER_OPEN_DRAWER)
+    // `notConfigured` is only present when no printer was ever set up, so there is
+    // no drawer to open. A printer that is set up but not answering is a fault.
+    openDrawer: (): Promise<{ success: boolean; notConfigured?: true; error?: string }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.PRINTER_OPEN_DRAWER)
   },
 
   // Setup
