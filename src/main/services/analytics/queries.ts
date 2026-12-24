@@ -1,5 +1,7 @@
 import { getDatabase } from '../database'
-import { localDateOffset } from '../../../shared/dates'
+import { localDateOffset, localDaysBetween } from '../../../shared/dates'
+import { round2 } from '../../../shared/money'
+import { COUNTED_SALE, inLocalDays } from './ledger'
 import type {
   DailySalesMetric,
   TopProduct,
@@ -12,86 +14,85 @@ import type {
  * Get aggregated metrics for a specific date
  */
 export function getDailyMetrics(date: string): DailySalesMetric | null {
-  const db = getDatabase()
-
-  // NEVER join product_sales_daily to sales: one row per product against one row
-  // per sale is a cartesian product, and every SUM came back multiplied by the
-  // day's transaction count. The transaction count is a scalar subquery instead.
-  //
-  // total_sales is NET: revenue excluding VAT, after discounts and refunds — the
-  // same figure the P&L and the Sales Report call net sales. Transactions are
-  // counted on the local date, which is how product_sales_daily is keyed;
-  // `date(created_at)` is the UTC date and moved 00:00–05:29 to the day before.
-  const metrics = db
-    .prepare(
-      `
-    SELECT
-      ? as date,
-      COALESCE(SUM(psd.revenue), 0) as total_sales,
-      COALESCE(SUM(psd.profit), 0) as total_profit,
-      COALESCE(SUM(psd.cost), 0) as total_cost,
-      (
-        SELECT COUNT(*) FROM sales
-        WHERE date(created_at, 'localtime') = ? AND status = 'completed'
-      ) as transaction_count,
-      COALESCE(SUM(psd.quantity_sold), 0) as items_sold,
-      CASE
-        WHEN (SELECT COUNT(*) FROM sales WHERE date(created_at, 'localtime') = ? AND status = 'completed') > 0
-        THEN COALESCE(SUM(psd.revenue), 0) /
-             (SELECT COUNT(*) FROM sales WHERE date(created_at, 'localtime') = ? AND status = 'completed')
-        ELSE 0
-      END as avg_transaction
-    FROM product_sales_daily psd
-    WHERE psd.date = ?
-  `
-    )
-    .get(date, date, date, date, date) as DailySalesMetric | undefined
-
-  return metrics || null
+  return getPeriodMetrics(date, date)[0] ?? null
 }
 
 /**
- * Get metrics for a date range (for trend charts)
+ * Get metrics for every day of a date range (for trend charts), including the
+ * days nothing was sold: those are zeros, not gaps the chart draws a line across.
+ *
+ * total_sales is NET: revenue excluding VAT, after discounts and after the
+ * refunds paid that day — the same figure the P&L and the Sales Report call net
+ * sales. It is negative on a day that paid back more than it took.
+ *
+ * transaction_count counts sales, not refunds, and avg_transaction is what those
+ * sales were worth. Refunds stay out of it: one paid today for last month's sale
+ * says nothing about the size of today's.
  */
 export function getPeriodMetrics(startDate: string, endDate: string): DailySalesMetric[] {
   const db = getDatabase()
 
-  // Same fan-out fix as getDailyMetrics — the per-day transaction count is a
-  // correlated subquery so it cannot multiply the psd aggregates.
-  const metrics = db
+  // Two passes, each grouped by day, and joined here. NEVER join
+  // product_sales_daily to sales in SQL: one row per product against one row per
+  // sale is a cartesian product, and every SUM came back multiplied by the day's
+  // transaction count. The scalar subquery that replaced it read the whole sales
+  // table again for each day of the range.
+  const rollup = db
     .prepare(
       `
     SELECT
-      psd.date,
-      COALESCE(SUM(psd.revenue), 0) as total_sales,
-      COALESCE(SUM(psd.profit), 0) as total_profit,
-      COALESCE(SUM(psd.cost), 0) as total_cost,
-      (
-        SELECT COUNT(*) FROM sales s
-        WHERE date(s.created_at, 'localtime') = psd.date AND s.status = 'completed'
-      ) as transaction_count,
-      COALESCE(SUM(psd.quantity_sold), 0) as items_sold,
-      CASE
-        WHEN (SELECT COUNT(*) FROM sales s
-              WHERE date(s.created_at, 'localtime') = psd.date AND s.status = 'completed') > 0
-        THEN COALESCE(SUM(psd.revenue), 0) /
-             (SELECT COUNT(*) FROM sales s
-              WHERE date(s.created_at, 'localtime') = psd.date AND s.status = 'completed')
-        ELSE 0
-      END as avg_transaction
-    FROM product_sales_daily psd
-    WHERE psd.date BETWEEN ? AND ?
-    GROUP BY psd.date
-    ORDER BY psd.date ASC
+      date,
+      SUM(revenue) as total_sales,
+      SUM(profit) as total_profit,
+      SUM(cost) as total_cost,
+      SUM(quantity_sold) as items_sold
+    FROM product_sales_daily
+    WHERE date BETWEEN ? AND ?
+    GROUP BY date
   `
     )
-    .all(startDate, endDate) as DailySalesMetric[]
+    .all(startDate, endDate) as Array<
+    Pick<DailySalesMetric, 'date' | 'total_sales' | 'total_profit' | 'total_cost' | 'items_sold'>
+  >
 
-  return metrics
+  // On the local date, which is how product_sales_daily is keyed; the UTC date
+  // moved 00:00–05:29 to the day before.
+  const inRange = inLocalDays('created_at', { start: startDate, end: endDate })
+  const sales = db
+    .prepare(
+      `
+    SELECT
+      date(created_at, 'localtime') as date,
+      COUNT(*) as transaction_count,
+      SUM(total - tax_amount) as net
+    FROM sales
+    WHERE ${COUNTED_SALE} ${inRange.sql}
+    GROUP BY 1
+  `
+    )
+    .all(...inRange.params) as Array<{ date: string; transaction_count: number; net: number }>
+
+  const rollupByDay = new Map(rollup.map((r) => [r.date, r]))
+  const salesByDay = new Map(sales.map((s) => [s.date, s]))
+
+  return localDaysBetween(startDate, endDate).map((date) => {
+    const money = rollupByDay.get(date)
+    const sold = salesByDay.get(date)
+    return {
+      date,
+      total_sales: round2(money?.total_sales ?? 0),
+      total_profit: round2(money?.total_profit ?? 0),
+      total_cost: round2(money?.total_cost ?? 0),
+      transaction_count: sold?.transaction_count ?? 0,
+      items_sold: money?.items_sold ?? 0,
+      avg_transaction: sold ? round2(sold.net / sold.transaction_count) : 0
+    }
+  })
 }
 
 /**
- * Get top selling products for a date range
+ * Get top selling products for a date range, net of the refunds paid in it. A
+ * product with more refunded than sold is negative, and comes last.
  */
 export function getTopProducts(
   startDate: string,
@@ -107,8 +108,8 @@ export function getTopProducts(
       psd.product_id,
       p.name as product_name,
       SUM(psd.quantity_sold) as total_quantity,
-      SUM(psd.revenue) as total_revenue,
-      SUM(psd.profit) as total_profit
+      ROUND(SUM(psd.revenue), 2) as total_revenue,
+      ROUND(SUM(psd.profit), 2) as total_profit
     FROM product_sales_daily psd
     JOIN products p ON psd.product_id = p.id
     WHERE psd.date BETWEEN ? AND ?
@@ -123,7 +124,11 @@ export function getTopProducts(
 }
 
 /**
- * Get sales breakdown by category for a date range
+ * Get sales breakdown by category for a date range, net of the refunds paid in it.
+ *
+ * `percentage` is the category's share of the categories that brought money in. A
+ * category that refunded more than it sold is negative and has no share: counting
+ * it in the total gave the others more than 100% between them.
  */
 export function getCategoryBreakdown(startDate: string, endDate: string): CategoryBreakdown[] {
   const db = getDatabase()
@@ -135,8 +140,8 @@ export function getCategoryBreakdown(startDate: string, endDate: string): Catego
       SELECT
         COALESCE(c.id, 'uncategorized') as category_id,
         COALESCE(c.name, 'Uncategorized') as category_name,
-        SUM(psd.revenue) as total_revenue,
-        SUM(psd.profit) as total_profit
+        ROUND(SUM(psd.revenue), 2) as total_revenue,
+        ROUND(SUM(psd.profit), 2) as total_profit
       FROM product_sales_daily psd
       JOIN products p ON psd.product_id = p.id
       LEFT JOIN categories c ON p.category_id = c.id
@@ -146,6 +151,7 @@ export function getCategoryBreakdown(startDate: string, endDate: string): Catego
     grand_total AS (
       SELECT SUM(total_revenue) as grand_total_revenue
       FROM category_totals
+      WHERE total_revenue > 0
     )
     SELECT
       ct.category_id,
@@ -153,7 +159,7 @@ export function getCategoryBreakdown(startDate: string, endDate: string): Catego
       ct.total_revenue,
       ct.total_profit,
       CASE
-        WHEN gt.grand_total_revenue > 0 THEN ROUND((ct.total_revenue / gt.grand_total_revenue) * 100, 2)
+        WHEN ct.total_revenue > 0 THEN ROUND((ct.total_revenue / gt.grand_total_revenue) * 100, 2)
         ELSE 0
       END as percentage
     FROM category_totals ct, grand_total gt
@@ -166,7 +172,9 @@ export function getCategoryBreakdown(startDate: string, endDate: string): Catego
 }
 
 /**
- * Get low stock alerts
+ * Get low stock alerts, most urgent first. All of them: a LIMIT 200 here made the
+ * count on the Alerts tab stop at 200 without saying so. The panel decides how
+ * many to draw.
  */
 export function getLowStockAlerts(): LowStockAlert[] {
   const db = getDatabase()
@@ -196,7 +204,6 @@ export function getLowStockAlerts(): LowStockAlert[] {
     -- by a subquery this is no longer an aggregate query, so HAVING is invalid.
     WHERE current_stock <= reorder_level
     ORDER BY (current_stock - reorder_level) ASC
-    LIMIT 200
   `
     )
     .all() as LowStockAlert[]

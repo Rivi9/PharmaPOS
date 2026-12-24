@@ -117,7 +117,8 @@ function freshDb() {
     );
     CREATE TABLE sale_refunds (
       id TEXT PRIMARY KEY, sale_id TEXT NOT NULL, items TEXT NOT NULL,
-      total_refunded REAL NOT NULL, tax_refunded REAL NOT NULL DEFAULT 0
+      total_refunded REAL NOT NULL, tax_refunded REAL NOT NULL DEFAULT 0,
+      restock INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
     );
     CREATE TABLE product_sales_daily (
       date TEXT NOT NULL, product_id TEXT NOT NULL, quantity_sold INTEGER NOT NULL DEFAULT 0,
@@ -190,7 +191,7 @@ console.log('\nThe rollup is net of the discount and keyed by the LOCAL date')
   check('profit on net revenue', rows[0].profit, 262.71)
 }
 
-console.log('\nA partial refund comes off the rollup, every time it is rebuilt')
+console.log('\nA same-day partial refund comes off the rollup, every time it is rebuilt')
 {
   const db = freshDb()
   insertSale(db, {
@@ -206,8 +207,14 @@ console.log('\nA partial refund comes off the rollup, every time it is rebuilt')
   const back = refundLineAmounts(line, 1)
   check('refund priced after the discount share', back.gross, 135) // (600 - 60) / 4
   db.prepare(
-    `INSERT INTO sale_refunds (id, sale_id, items, total_refunded, tax_refunded) VALUES ('r1', 's2', ?, ?, ?)`
-  ).run(JSON.stringify([{ product_id: 'p1', quantity: 1 }]), back.gross, back.tax)
+    `INSERT INTO sale_refunds (id, sale_id, items, total_refunded, tax_refunded, created_at)
+     VALUES ('r1', 's2', ?, ?, ?, ?)`
+  ).run(
+    JSON.stringify([{ product_id: 'p1', quantity: 1 }]),
+    back.gross,
+    back.tax,
+    noon.toISOString()
+  )
 
   rebuildProductSalesDaily(db)
   const once = db.prepare("SELECT * FROM product_sales_daily WHERE product_id = 'p1'").all()[0]
@@ -237,22 +244,34 @@ console.log('\nA partial refund comes off the rollup, every time it is rebuilt')
   )
 }
 
-console.log('\nVoided and fully refunded sales contribute nothing')
+// The day a refund is booked on has its own test: refund-dates.test.mjs.
+console.log('\nA voided sale contributes nothing; a refunded one stays on its day')
 {
-  const db = freshDb()
-  insertSale(db, {
-    id: 'v',
-    created: noon,
-    status: 'voided',
-    lines: [{ product_id: 'p1', quantity: 1, line_total: 50, cost_price: 10 }]
-  })
-  insertSale(db, {
-    id: 'f',
-    created: noon,
-    status: 'refunded',
-    lines: [{ product_id: 'p1', quantity: 1, line_total: 50, cost_price: 10 }]
-  })
-  check('no rows', rebuildProductSalesDaily(db), 0)
+  const lines = [{ product_id: 'p1', quantity: 1, line_total: 50, cost_price: 10 }]
+  const voided = freshDb()
+  insertSale(voided, { id: 'v', created: noon, status: 'voided', lines })
+  check('voided: no rows', rebuildProductSalesDaily(voided), 0)
+
+  const refunded = freshDb()
+  insertSale(refunded, { id: 'f', created: noon, status: 'refunded', lines })
+  const nextDay = new Date(2026, 2, 16, 12, 0)
+  refunded
+    .prepare(
+      `INSERT INTO sale_refunds (id, sale_id, items, total_refunded, created_at)
+       VALUES ('r', 'f', '[{"product_id":"p1","quantity":1}]', 50, ?)`
+    )
+    .run(nextDay.toISOString())
+  check('refunded the next day: a row for each day', rebuildProductSalesDaily(refunded), 2)
+  check(
+    'sold on its own day, given back on the day it was paid',
+    refunded
+      .prepare('SELECT date, quantity_sold, revenue FROM product_sales_daily ORDER BY date')
+      .all(),
+    [
+      { date: localDate(noon), quantity_sold: 1, revenue: 42.37 },
+      { date: localDate(nextDay), quantity_sold: -1, revenue: -42.37 }
+    ]
+  )
 }
 
 console.log('\nMigration 9 repairs discounted sales written before the fix')
