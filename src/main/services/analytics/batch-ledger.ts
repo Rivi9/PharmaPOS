@@ -1,5 +1,11 @@
 import { round2 } from '../../../shared/money'
-import { refundedItems, saleLineAmounts, type LedgerLine, type SqlHandle } from './ledger'
+import {
+  assignRefund,
+  refundedItems,
+  saleLineAmounts,
+  type LedgerLine,
+  type SqlHandle
+} from './ledger'
 
 /** One sale line's draw on a batch, for the recall trail and the batch's margin. */
 export interface BatchSale {
@@ -38,12 +44,9 @@ export function batchSales(
     .prepare(
       `SELECT s.id AS sale_id, s.receipt_number, s.created_at, s.status,
               sib.sale_item_id, sib.quantity, sib.cost_price, sib.selling_price,
-              si.product_id, si.quantity AS line_quantity, si.line_total,
+              si.quantity AS line_quantity, si.line_total,
               COALESCE(si.discount_amount, 0) AS discount_amount,
-              COALESCE(si.tax_amount, 0) AS tax_amount,
-              NOT EXISTS (SELECT 1 FROM sale_items e
-                          WHERE e.sale_id = si.sale_id AND e.product_id = si.product_id
-                            AND e.rowid < si.rowid) AS takes_refunds
+              COALESCE(si.tax_amount, 0) AS tax_amount
        FROM sale_item_batches sib
        JOIN sales s ON s.id = sib.sale_id
        JOIN sale_items si ON si.id = sib.sale_item_id
@@ -54,10 +57,7 @@ export function batchSales(
     Omit<BatchSale, 'refunded_quantity'> &
       Omit<LedgerLine, 'quantity' | 'cost_price'> & {
         sale_item_id: string
-        product_id: string
         line_quantity: number
-        /** Refunds belong to the first line of their product (createRefund's rule). */
-        takes_refunds: number
       }
   >
 
@@ -75,7 +75,21 @@ export function batchSales(
     draws.set(draw.sale_item_id, [...(draws.get(draw.sale_item_id) ?? []), draw])
   }
 
+  const linesOf = new Map<string, Array<{ id: string; product_id: string; quantity: number }>>()
+  const lineRows = db
+    .prepare(
+      `SELECT id, sale_id, product_id, quantity FROM sale_items
+       WHERE sale_id IN (SELECT sale_id FROM sale_item_batches WHERE batch_id = ?)
+       ORDER BY rowid`
+    )
+    .all(batchId) as Array<{ id: string; sale_id: string; product_id: string; quantity: number }>
+  for (const line of lineRows) {
+    linesOf.set(line.sale_id, [...(linesOf.get(line.sale_id) ?? []), line])
+  }
+
+  // Each sale line's refunds, oldest first.
   const refunds = new Map<string, Array<{ quantity: number; restocked: boolean }>>()
+  const refunded = new Map<string, number>()
   const refundRows = db
     .prepare(
       `SELECT sale_id, items, restock FROM sale_refunds
@@ -84,18 +98,21 @@ export function batchSales(
     )
     .all(batchId) as Array<{ sale_id: string; items: string; restock: number }>
   for (const refund of refundRows) {
-    for (const item of refundedItems(refund.items)) {
-      const key = `${refund.sale_id}\u0000${item.product_id}`
-      const list = refunds.get(key) ?? []
-      list.push({ quantity: item.quantity, restocked: refund.restock === 1 })
-      refunds.set(key, list)
+    const parts = assignRefund(
+      linesOf.get(refund.sale_id) ?? [],
+      refundedItems(refund.items),
+      refunded
+    )
+    for (const { line, quantity } of parts) {
+      const list = refunds.get(line.id) ?? []
+      list.push({ quantity, restocked: refund.restock === 1 })
+      refunds.set(line.id, list)
     }
   }
 
   /** The units of this batch that came back, and those of them restocked. */
   const returned = (row: (typeof rows)[number]): { units: number; restocked: number } => {
     const back = { units: 0, restocked: 0 }
-    if (!row.takes_refunds) return back
     // This batch gave the units from `first` up to `last` of the line.
     let first = 0
     for (const draw of draws.get(row.sale_item_id) ?? []) {
@@ -104,7 +121,7 @@ export function batchSales(
     }
     const last = first + row.quantity
     let from = 0
-    for (const refund of refunds.get(`${row.sale_id}\u0000${row.product_id}`) ?? []) {
+    for (const refund of refunds.get(row.sale_item_id) ?? []) {
       const to = from + refund.quantity
       const units = Math.max(Math.min(to, last) - Math.max(from, first), 0)
       back.units += units

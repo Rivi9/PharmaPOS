@@ -227,7 +227,10 @@ export function insertSale(
   })
 }
 
-/** A refund as createRefund stores it. `items`: `[[productId, quantity]]`. */
+/**
+ * A refund as createRefund stores it. `items`: `[[productId, quantity, saleItemId]]`.
+ * Leave the sale line out for a refund from before it was recorded.
+ */
 export function insertRefund(
   db,
   { id, sale, at, items, total, tax = 0, cash = total, restock = 1, shift = 'shift', full = false }
@@ -239,7 +242,9 @@ export function insertRefund(
   ).run(
     id,
     sale,
-    JSON.stringify(items.map(([product_id, quantity]) => ({ product_id, quantity }))),
+    JSON.stringify(
+      items.map(([product_id, quantity, sale_item_id]) => ({ sale_item_id, product_id, quantity }))
+    ),
     total,
     tax,
     cash,

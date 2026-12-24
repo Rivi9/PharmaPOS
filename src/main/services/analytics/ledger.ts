@@ -151,24 +151,80 @@ export function inLocalDays(
   }
 }
 
-type SoldLine = LedgerLine & { sale_id: string; product_id: string }
+type SoldLine = LedgerLine & { id: string; sale_id: string; product_id: string }
 
-const SOLD_LINE_COLUMNS = `si.sale_id, si.product_id, si.quantity, si.line_total,
+const SOLD_LINE_COLUMNS = `si.id, si.sale_id, si.product_id, si.quantity, si.line_total,
               COALESCE(si.discount_amount, 0) AS discount_amount,
               COALESCE(si.tax_amount, 0) AS tax_amount,
               COALESCE(si.cost_price, 0) AS cost_price`
 
-/** The units each refund gave back. A malformed historical row gives none. */
-export function refundedItems(items: string): Array<{ product_id: string; quantity: number }> {
+export interface RefundedItem {
+  /** The `sale_items` line. Refunds from before it was recorded name only the product. */
+  sale_item_id?: string
+  product_id: string
+  quantity: number
+}
+
+/**
+ * The units each refund gave back. A malformed historical row gives none: it must
+ * not block a legitimate refund, or a report.
+ */
+export function refundedItems(items: string): RefundedItem[] {
   try {
     const parsed = JSON.parse(items)
     if (!Array.isArray(parsed)) return []
     return parsed
-      .map((i) => ({ product_id: i?.product_id, quantity: Number(i?.quantity) }))
+      .map((i) => ({
+        sale_item_id: i?.sale_item_id,
+        product_id: i?.product_id,
+        quantity: Number(i?.quantity)
+      }))
       .filter((i) => i.quantity > 0)
   } catch {
-    return [] // createRefund skips it the same way
+    return []
   }
+}
+
+/**
+ * The sale lines a refund's units came from: the one rule for it, shared by
+ * `createRefund`, the reports and Batch History.
+ *
+ * `lines` are the sale's lines in the order they were rung up. An item that names
+ * its line is taken from it. An older item, which names only the product, was
+ * always taken from that product's first line, so it is counted there, and on the
+ * next line if the first cannot hold it.
+ *
+ * `refunded` is the units refunded so far by line id, and is added to. Go through
+ * a sale's refunds oldest first: `before`, the units of the line refunded earlier,
+ * decides what these are worth (`refundLineAmounts`) and which batch they are from.
+ */
+export function assignRefund<L extends { id: string; product_id: string; quantity: number }>(
+  lines: L[],
+  items: RefundedItem[],
+  refunded: Map<string, number>
+): Array<{ line: L; quantity: number; before: number }> {
+  const parts: Array<{ line: L; quantity: number; before: number }> = []
+  const take = (line: L, quantity: number): void => {
+    const before = refunded.get(line.id) ?? 0
+    refunded.set(line.id, before + quantity)
+    parts.push({ line, quantity, before })
+  }
+  for (const item of items) {
+    const named = item.sale_item_id && lines.find((l) => l.id === item.sale_item_id)
+    if (named) {
+      take(named, item.quantity)
+      continue
+    }
+    let left = item.quantity
+    for (const line of lines) {
+      if (line.product_id !== item.product_id) continue
+      const quantity = Math.min(left, line.quantity - (refunded.get(line.id) ?? 0))
+      if (quantity <= 0) continue
+      take(line, quantity)
+      left -= quantity
+    }
+  }
+  return parts
 }
 
 /**
@@ -221,7 +277,7 @@ export function saleLedger(
   return { sales, entries }
 }
 
-/** The refunds paid on the local days in `range`, one entry per product. */
+/** The refunds paid on the local days in `range`, one entry per sale line. */
 function refundEntries(db: SqlHandle, range?: LocalDayRange): LedgerEntry[] {
   const paid = range ? inLocalDays('created_at', range) : { sql: '', params: [] }
   const refundedSales = `SELECT sale_id FROM sale_refunds WHERE 1 = 1 ${paid.sql}`
@@ -247,8 +303,7 @@ function refundEntries(db: SqlHandle, range?: LocalDayRange): LedgerEntry[] {
   }>
   if (refunds.length === 0) return []
 
-  // A refund item belongs to the first line of its product (createRefund's rule).
-  const lineOf = new Map<string, SoldLine>()
+  const linesOf = new Map<string, SoldLine[]>()
   const lines = db
     .prepare(
       `SELECT ${SOLD_LINE_COLUMNS}
@@ -257,22 +312,23 @@ function refundEntries(db: SqlHandle, range?: LocalDayRange): LedgerEntry[] {
     )
     .all(...paid.params) as SoldLine[]
   for (const line of lines) {
-    const key = `${line.sale_id}\u0000${line.product_id}`
-    if (!lineOf.has(key)) lineOf.set(key, line)
+    const list = linesOf.get(line.sale_id)
+    if (list) list.push(line)
+    else linesOf.set(line.sale_id, [line])
   }
 
   const entries: LedgerEntry[] = []
   const alreadyRefunded = new Map<string, number>()
   for (const refund of refunds) {
-    const priced: Array<{ product_id: string; quantity: number; back: LedgerAmounts }> = []
-    for (const item of refundedItems(refund.items)) {
-      const key = `${refund.sale_id}\u0000${item.product_id}`
-      const line = lineOf.get(key)
-      if (!line) continue
-      const before = alreadyRefunded.get(key) ?? 0
-      alreadyRefunded.set(key, before + item.quantity)
-      priced.push({ ...item, back: refundLineAmounts(line, item.quantity, before) })
-    }
+    const priced = assignRefund(
+      linesOf.get(refund.sale_id) ?? [],
+      refundedItems(refund.items),
+      alreadyRefunded
+    ).map(({ line, quantity, before }) => ({
+      product_id: line.product_id,
+      quantity,
+      back: refundLineAmounts(line, quantity, before)
+    }))
     if (range && (refund.date < range.start || refund.date > range.end)) continue
 
     // The gross is the money that was handed back, as recorded, so the reports

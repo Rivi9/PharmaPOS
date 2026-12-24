@@ -88,8 +88,20 @@ test('a refund today for an old sale leaves its day alone, and today goes below 
   const before = await salesReport(ctx.page, saleDay)
   expect(before).toMatchObject({ total_gross_sales: 1180, total_vat: 180, total_transactions: 1 })
 
+  await ipc(ctx.page, `window.electron.analytics.runAggregation('x', ${JSON.stringify(saleDay)})`)
+  const revenue = (day: string): Promise<number> =>
+    ctx.page.evaluate(
+      async (d) =>
+        (await window.electron.analytics.reports.generateProfitLossReport('x', d, d)).total_revenue,
+      day
+    )
+  expect(await revenue(saleDay)).toBe(1000)
+
   await refundAll(ctx.page, p)
 
+  // Straight away, before Analytics re-aggregates anything.
+  expect(await revenue(saleDay)).toBe(1000)
+  expect(await revenue(localDateString())).toBe(-1000)
   expect(await salesReport(ctx.page, saleDay)).toEqual(before)
   expect(await salesReport(ctx.page, localDateString())).toMatchObject({
     total_refunded: 1180,

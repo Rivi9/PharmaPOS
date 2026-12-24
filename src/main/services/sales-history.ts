@@ -1,6 +1,6 @@
 import { round2 } from '../../shared/money'
 import { normalisePhone } from '../../shared/customers'
-import { refundLineAmounts, saleLineAmounts } from './analytics/ledger'
+import { assignRefund, refundedItems, refundLineAmounts, saleLineAmounts } from './analytics/ledger'
 import {
   SALE_LIST_STATUSES,
   type RefundQuote,
@@ -204,42 +204,13 @@ function soldLines(db: SqlHandle, saleId: string): SoldLine[] {
     .all(saleId) as SoldLine[]
 }
 
-/**
- * Units already refunded, per sale line (`sale_items.id`).
- *
- * A refund names the line it is against. Older ones name only the product, and
- * were always taken from that product's first line, so they are counted there —
- * and on its next line if the first cannot hold them.
- */
+/** Units already refunded, per sale line (`sale_items.id`). */
 function refundedByLine(db: SqlHandle, saleId: string, sold: SoldLine[]): Map<string, number> {
   const rows = db
     .prepare('SELECT items FROM sale_refunds WHERE sale_id = ? ORDER BY created_at, rowid')
     .all(saleId) as Array<{ items: string }>
   const refunded = new Map<string, number>()
-  const add = (lineId: string, quantity: number): void => {
-    refunded.set(lineId, (refunded.get(lineId) ?? 0) + quantity)
-  }
-  for (const row of rows) {
-    let items: Array<{ sale_item_id?: string; product_id: string; quantity: number }>
-    try {
-      items = JSON.parse(row.items)
-    } catch {
-      continue // a malformed historical row must not block a legitimate refund
-    }
-    for (const item of Array.isArray(items) ? items : []) {
-      let left = Number(item.quantity)
-      if (!(left > 0)) continue
-      if (item.sale_item_id && sold.some((l) => l.id === item.sale_item_id)) {
-        add(item.sale_item_id, left)
-        continue
-      }
-      for (const line of sold.filter((l) => l.product_id === item.product_id)) {
-        const take = Math.min(left, Math.max(line.quantity - (refunded.get(line.id) ?? 0), 0))
-        add(line.id, take)
-        left -= take
-      }
-    }
-  }
+  for (const row of rows) assignRefund(sold, refundedItems(row.items), refunded)
   return refunded
 }
 
@@ -316,8 +287,11 @@ export function quoteRefund(
     if (quantity > remaining) {
       throw new Error(`Cannot refund ${quantity} of ${name} — only ${remaining} remain refundable`)
     }
-    counted.set(soldLine.id, (counted.get(soldLine.id) ?? 0) + quantity)
-    const back = refundLineAmounts(soldLine, quantity)
+    // Priced on top of the units refunded before, so the refunds of a line add up
+    // to the line, VAT included.
+    const before = counted.get(soldLine.id) ?? 0
+    counted.set(soldLine.id, before + quantity)
+    const back = refundLineAmounts(soldLine, quantity, before)
     amount = round2(amount + back.gross)
     tax = round2(tax + back.tax)
     lines.push({
