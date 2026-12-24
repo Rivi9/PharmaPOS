@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { ProductEntry } from '@renderer/components/pos/ProductEntry'
+import { useEffect, useRef, useState } from 'react'
+import { ProductEntry, type ProductEntryHandle } from '@renderer/components/pos/ProductEntry'
 import { QuickItems } from '@renderer/components/pos/QuickItems'
 import { ShoppingCart } from '@renderer/components/pos/ShoppingCart'
 import { PaymentModal } from '@renderer/components/pos/PaymentModal'
@@ -11,9 +11,13 @@ import { toast } from 'sonner'
 import { ScrollArea } from '@renderer/components/ui/scroll-area'
 import { usePOSStore } from '@renderer/stores/posStore'
 import { useKeyboardShortcuts } from '@renderer/hooks/useKeyboardShortcuts'
+import { useBarcodeScanner } from '@renderer/hooks/useBarcodeScanner'
+import { useScanBoxFocus } from '@renderer/hooks/useScanBoxFocus'
 import { useCustomerDisplay } from '@renderer/hooks/useCustomerDisplay'
 import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
 import { useConfirm } from '@renderer/hooks/useConfirm'
+import { openDialogCount } from '@renderer/lib/focus'
+import { playErrorBeep } from '@renderer/lib/error-beep'
 
 export function POSPage(): React.JSX.Element {
   const [paymentModalOpen, setPaymentModalOpen] = useState(false)
@@ -27,6 +31,8 @@ export function POSPage(): React.JSX.Element {
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const { confirm, confirmProps } = useConfirm()
   const [cashMovementOpen, setCashMovementOpen] = useState(false)
+  const productEntry = useRef<ProductEntryHandle>(null)
+  const scanBox = useRef<HTMLInputElement>(null)
 
   // Sync cart state to customer display window
   useCustomerDisplay()
@@ -87,14 +93,67 @@ export function POSPage(): React.JSX.Element {
     holdCurrentSale()
   }
 
+  /** F5. Asks what the Recall button in the cart asks, in the same words. */
+  const handleRecall = async (): Promise<void> => {
+    if (heldSale === null) return
+    if (items.length > 0) {
+      const ok = await confirm({
+        title: 'Replace Current Cart?',
+        description:
+          'Recalling the held sale will discard the items currently in your cart. Continue?',
+        confirmLabel: 'Recall Sale'
+      })
+      if (!ok) return
+    }
+    recallHeldSale()
+  }
+
+  /**
+   * A barcode scanned anywhere on the till. An open receipt belongs to a finished
+   * sale, so the scan is the next customer's first item. Any other window is a
+   * question or an amount half entered: the scan must not touch it, nor change
+   * the cart behind it.
+   */
+  const handleScan = (code: string): void => {
+    const dialogs = openDialogCount()
+    if (dialogs === 1 && searchModalOpen) {
+      productEntry.current?.searchList(code)
+      return
+    }
+    if (dialogs > 1 || (dialogs === 1 && !receiptPreviewOpen)) {
+      toast.warning('Scan ignored. Finish or close this window first.', { id: 'scan-ignored' })
+      playErrorBeep()
+      return
+    }
+    if (receiptPreviewOpen) handleReceiptClose()
+    productEntry.current?.scan(code)
+  }
+  useBarcodeScanner(handleScan, scanBox)
+  useScanBoxFocus(scanBox)
+
+  /**
+   * A tap on Hold or Pay takes the focus out of the quantity box, which saves the
+   * number typed there. A function key does not, so do it here.
+   */
+  const saveTypedQuantity = (): void => {
+    const active = document.activeElement
+    if (active instanceof HTMLInputElement && active !== scanBox.current) active.blur()
+  }
+
   // Keyboard shortcuts
   useKeyboardShortcuts({
     onF2: () => setSearchModalOpen(true),
-    onF4: () => void handleHold(),
-    onF5: () => heldSale !== null && recallHeldSale(),
+    onF4: () => {
+      saveTypedQuantity()
+      void handleHold()
+    },
+    onF5: () => void handleRecall(),
     // F8 goes through the same confirmation dialog as the Clear button
     onF8: () => items.length > 0 && setClearConfirmOpen(true),
-    onF9: handlePayment,
+    onF9: () => {
+      saveTypedQuantity()
+      handlePayment()
+    },
     onEscape: () => {
       if (searchModalOpen) setSearchModalOpen(false)
       if (paymentModalOpen) setPaymentModalOpen(false)
@@ -114,7 +173,12 @@ export function POSPage(): React.JSX.Element {
               Cash In / Out
             </Button>
           </div>
-          <ProductEntry searchOpen={searchModalOpen} onSearchOpenChange={setSearchModalOpen} />
+          <ProductEntry
+            ref={productEntry}
+            inputRef={scanBox}
+            searchOpen={searchModalOpen}
+            onSearchOpenChange={setSearchModalOpen}
+          />
         </div>
 
         <div className="flex min-h-0 flex-1 flex-col rounded-2xl border bg-card shadow-xs">
