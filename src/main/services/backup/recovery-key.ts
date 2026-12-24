@@ -186,6 +186,11 @@ export function adoptRecoveryKey(key: string): void {
   rememberKey(key)
 }
 
+/** The operator has the current key: they have just typed it, or been shown it. */
+export function markRecoveryKeySeen(): void {
+  if (isRecoveryKeyReplaced()) writeSetting(REPLACED_KEY, '')
+}
+
 /** A new key was made because the old one could not be opened, and nobody has seen it yet. */
 export function isRecoveryKeyReplaced(): boolean {
   return readSetting(REPLACED_KEY) === '1'
@@ -195,6 +200,6 @@ export function isRecoveryKeyReplaced(): boolean {
 export function revealRecoveryKey(): { key: string; replaced: boolean } {
   const key = getBackupRecoveryKey()
   const replaced = isRecoveryKeyReplaced()
-  if (replaced) writeSetting(REPLACED_KEY, '')
+  markRecoveryKeySeen()
   return { key, replaced }
 }

@@ -107,7 +107,8 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
     await Promise.race([app.close().catch(() => {}), new Promise((r) => setTimeout(r, 5_000))])
     if (child.exitCode === null && !child.killed) {
       const gone = new Promise((r) => child.once('exit', r))
-      child.kill()
+      // Not a plain kill(): Electron answers SIGTERM with the same guarded quit.
+      child.kill('SIGKILL')
       await Promise.race([gone, new Promise((r) => setTimeout(r, 5_000))])
     }
   }

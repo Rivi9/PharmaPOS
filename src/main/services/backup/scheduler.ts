@@ -110,6 +110,14 @@ export function stopBackupScheduler(): void {
   }
 }
 
+let shuttingDown = false
+
+/** Stop for good. A backup cut short by the exit is not a failed backup. */
+export function shutDownBackups(): void {
+  shuttingDown = true
+  stopBackupScheduler()
+}
+
 /**
  * Take a backup and record how it went, for Settings and the header warning.
  * Manual backups go through here too: they are just as good a backup, and used
@@ -122,6 +130,7 @@ export async function createRecordedBackup(password?: string): Promise<string> {
     writeSetting('last_backup_error', '')
     return backupPath
   } catch (error) {
+    if (shuttingDown) throw error
     try {
       writeSetting('last_backup_error', (error as Error).message)
     } catch {

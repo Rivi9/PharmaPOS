@@ -15,6 +15,7 @@ import {
   adoptRecoveryKey,
   getBackupRecoveryKey,
   knownRecoveryKeys,
+  markRecoveryKeySeen,
   typedKeyForms
 } from './recovery-key'
 import { LATEST_VERSION } from '../../db/index'
@@ -63,6 +64,7 @@ export async function restoreBackup(
     if (keyToKeep) {
       try {
         adoptRecoveryKey(keyToKeep)
+        if (openedByTyping) markRecoveryKeySeen()
       } catch (error) {
         logError('Could not store the recovery key after a restore', error as Error)
       }
