@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useCallback, useEffect } from 'react'
 import { Package } from 'lucide-react'
 import { useProductStore } from '@renderer/stores/productStore'
 import { usePOSStore } from '@renderer/stores/posStore'
@@ -12,6 +12,9 @@ import {
 } from '@renderer/components/ui/empty'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
+import { localDateString } from '../../../../shared/dates'
+
+const DATE_CHECK_MS = 30_000
 
 interface QuickItemsProps {
   refreshTrigger?: number
@@ -23,18 +26,38 @@ export function QuickItems({ refreshTrigger }: QuickItemsProps = {}): React.JSX.
   const setQuickItems = useProductStore((state) => state.setQuickItems)
   const addItem = usePOSStore((state) => state.addItem)
 
+  const loadQuickItems = useCallback(async (): Promise<void> => {
+    try {
+      const items = await window.electron.getQuickItems()
+      setQuickItems(items)
+    } catch (err) {
+      console.error('Failed to load quick items:', err)
+    }
+  }, [setQuickItems])
+
   // Load quick items on mount and whenever a sale completes (refreshTrigger changes)
   useEffect(() => {
-    const loadQuickItems = async (): Promise<void> => {
-      try {
-        const items = await window.electron.getQuickItems()
-        setQuickItems(items)
-      } catch (err) {
-        console.error('Failed to load quick items:', err)
-      }
-    }
     void loadQuickItems()
-  }, [refreshTrigger, setQuickItems])
+  }, [refreshTrigger, loadQuickItems])
+
+  // A tap adds the price and stock shown here, and both follow the batch that sells
+  // next. That changes at midnight, when a batch expires, with the till left on
+  // this screen; the sale would then be refused for its old price.
+  useEffect(() => {
+    let loadedOn = localDateString()
+    const reload = (): void => {
+      loadedOn = localDateString()
+      void loadQuickItems()
+    }
+    const timer = setInterval(() => {
+      if (localDateString() !== loadedOn) reload()
+    }, DATE_CHECK_MS)
+    window.addEventListener('focus', reload)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('focus', reload)
+    }
+  }, [loadQuickItems])
 
   const handleQuickAdd = (product: (typeof quickItems)[0]): void => {
     if (!product.total_stock || product.total_stock === 0) {
