@@ -1,8 +1,9 @@
+import { DatabaseSync } from 'node:sqlite'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import { launchApp, ipc, type LaunchedApp } from './helpers/app'
 import { bootToPos, completeSetup, login } from './helpers/flows'
 import { scanBarcode } from './helpers/scanner'
-import { query, seedProduct } from './helpers/seed'
+import { expireBatch, query, seedProduct, type SeededProduct } from './helpers/seed'
 
 /**
  * A barcode scanner is a keyboard: it types into whatever has focus and ends
@@ -93,6 +94,36 @@ async function expectIgnored(): Promise<void> {
   await expect.poll(beeps).toBeGreaterThan(0)
 }
 
+/** Sell one unit through the real IPC channel, so the product is a best seller. */
+async function sellOne(p: SeededProduct): Promise<void> {
+  const total = p.unitPrice
+  const sale = await ipc(
+    page,
+    `window.electron.createSale(${JSON.stringify({
+      items: [
+        {
+          product_id: p.productId,
+          product_name: p.name,
+          quantity: 1,
+          unit_price: total,
+          line_total: total
+        }
+      ],
+      subtotal: total,
+      discount_amount: 0,
+      discount_type: null,
+      discount_value: 0,
+      tax_amount: 0,
+      total,
+      payment_method: 'cash',
+      cash_received: total,
+      card_received: 0,
+      change_given: 0
+    })})`
+  )
+  expect(sale).toHaveProperty('sale_id')
+}
+
 async function bootTill(): Promise<void> {
   ctx = await launchApp()
   page = ctx.page
@@ -133,31 +164,7 @@ async function bootTill(): Promise<void> {
     quantity: 0
   })
   // One earlier sale, so there is a Quick item to tap.
-  const sale = await ipc(
-    page,
-    `window.electron.createSale(${JSON.stringify({
-      items: [
-        {
-          product_id: quick.productId,
-          product_name: quick.name,
-          quantity: 1,
-          unit_price: 25,
-          line_total: 25
-        }
-      ],
-      subtotal: 25,
-      discount_amount: 0,
-      discount_type: null,
-      discount_value: 0,
-      tax_amount: 0,
-      total: 25,
-      payment_method: 'cash',
-      cash_received: 25,
-      card_received: 0,
-      change_given: 0
-    })})`
-  )
-  expect(sale).toHaveProperty('sale_id')
+  await sellOne(quick)
 }
 
 for (const delay of [3, 15]) {
@@ -569,6 +576,27 @@ test.describe('the till by hand', () => {
     await expect(page.getByRole('dialog').getByText('Rs. 25.00').first()).toBeVisible()
   })
 
+  test('Escape closes an idle payment dialog and keeps the cart', async () => {
+    await addLine(PANADOL)
+    await button(/^Pay /).click()
+    await expect(button('Complete Sale')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expectCart([[PANADOL.name, 1]])
+  })
+
+  test('stock on its expiry date is sold with a warning, not called expired', async () => {
+    const d = new Date()
+    const today = [d.getFullYear(), d.getMonth() + 1, d.getDate()]
+      .map((n) => String(n).padStart(2, '0'))
+      .join('-')
+    expireBatch(ctx.dbPath, 'b4', today)
+    await scanBarcode(page, AZITHRO.code)
+    await expect(page.getByText(`${AZITHRO.name} expires today`)).toBeVisible()
+    await expect(page.getByText(/is EXPIRED/)).toHaveCount(0)
+    await expectCart([[AZITHRO.name, 1]])
+  })
+
   test('F5 asks before it replaces a cart', async () => {
     await addLine(AMOX)
     await page.keyboard.press('F4')
@@ -642,6 +670,44 @@ test.describe('the till by hand', () => {
     await search.click()
     await scanBarcode(page, PANADOL.code, { delay: 3 })
     await expect(search).toHaveValue(PANADOL.code)
+  })
+})
+
+test.describe('Quick items', () => {
+  test('prices are read again when the window gets focus and when the date changes', async () => {
+    ctx = await launchApp()
+    page = ctx.page
+    try {
+      await bootToPos(page)
+      const p = seedProduct(ctx.dbPath, { name: CETIRIZINE.name, unitPrice: 25 })
+      await sellOne(p)
+      const setPrice = (price: number): void => {
+        const db = new DatabaseSync(ctx.dbPath)
+        db.prepare('UPDATE products SET unit_price = ? WHERE id = ?').run(price, p.productId)
+        db.close()
+      }
+      const tile = page.getByRole('button', { name: new RegExp(`^${p.name}`) })
+
+      // A clock the test can move, with the till left open on this screen.
+      await page.clock.install()
+      await page.reload()
+      await expect(tile).toContainText('Rs. 25.00')
+
+      setPrice(30)
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await expect(tile).toContainText('Rs. 30.00')
+
+      setPrice(35)
+      await page.clock.fastForward('00:31')
+      await page.waitForTimeout(300)
+      await expect(tile).toContainText('Rs. 30.00')
+      await page.clock.fastForward('24:00:00')
+      await expect(tile).toContainText('Rs. 35.00')
+      await tile.click()
+      await expect(button('Pay Rs. 35.00')).toBeVisible()
+    } finally {
+      await ctx.close()
+    }
   })
 })
 

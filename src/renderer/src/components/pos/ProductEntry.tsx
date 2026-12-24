@@ -31,14 +31,16 @@ const SUGGESTION_LIMIT = 8
 /** Expiry notice for a product that was just added; local calendar days (L9). */
 function warnIfExpiring(product: Product): void {
   if (!product.nearest_expiry) return
-  const days = daysUntil(product.nearest_expiry) ?? 0
-  if (days <= 0) {
-    toast.error(`${product.name} is EXPIRED`, { description: `Expiry ${product.nearest_expiry}` })
-  } else if (days <= 30) {
-    toast.warning(`${product.name} expires in ${days} day${days === 1 ? '' : 's'}`, {
-      description: `Expiry ${product.nearest_expiry}`
-    })
+  const days = daysUntil(product.nearest_expiry)
+  if (days === null || days > 30) return
+  const description = `Expiry ${product.nearest_expiry}`
+  if (days < 0) {
+    toast.error(`${product.name} is EXPIRED`, { description })
+    return
   }
+  // Stock may still be sold on its expiry date.
+  const when = days === 0 ? 'today' : `in ${days} day${days === 1 ? '' : 's'}`
+  toast.warning(`${product.name} expires ${when}`, { description })
 }
 
 export function ProductEntry({

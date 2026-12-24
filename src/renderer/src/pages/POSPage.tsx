@@ -156,7 +156,8 @@ export function POSPage(): React.JSX.Element {
     },
     onEscape: () => {
       if (searchModalOpen) setSearchModalOpen(false)
-      if (paymentModalOpen) setPaymentModalOpen(false)
+      // Not the payment dialog: it closes itself on Escape, and only it knows
+      // whether a sale is being saved.
       if (receiptPreviewOpen) handleReceiptClose()
     }
   })
