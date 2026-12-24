@@ -3,13 +3,17 @@ import { getDb } from '../db/index'
 import { getDatabase } from './database'
 import { products } from '../db/schema'
 import type { Product, NewProduct } from '../db/schema'
-import { productSearchQuery } from '../../shared/product-search'
+import {
+  productSearchQuery,
+  sellableBatch,
+  sellableStockSql,
+  FEFO_ORDER,
+  NEAREST_EXPIRY_SQL,
+  TILL_PRICE_SQL
+} from '../../shared/product-search'
 
 export type { Product, NewProduct }
 
-/**
- * Get all active products ordered by name
- */
 /**
  * R1: the POS shows and charges the selling price of the batch FEFO will draw
  * from next, falling back to the product price when that batch has none set.
@@ -24,6 +28,15 @@ function withBatchPrice<T>(row: T): T {
   return row
 }
 
+/** Stock, price and expiry as the till quotes them, over alias `p` (products). */
+const TILL_QUOTE_COLUMNS = `
+      ${sellableStockSql('p.id')} AS total_stock,
+      ${TILL_PRICE_SQL} AS batch_unit_price,
+      ${NEAREST_EXPIRY_SQL} AS nearest_expiry`
+
+/**
+ * Get all active products ordered by name
+ */
 export function getProducts(): Product[] {
   return getDb()
     .select()
@@ -73,26 +86,7 @@ export function getProductByBarcode(
     .prepare(
       `
     SELECT
-      p.*,
-      COALESCE((
-        SELECT SUM(b.quantity) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
-      ), 0) as total_stock,
-      COALESCE((
-        SELECT b.selling_price FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0 AND b.selling_price IS NOT NULL
-          AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
-        ORDER BY
-          CASE WHEN b.expiry_date IS NULL OR b.expiry_date = '' THEN 1 ELSE 0 END,
-          b.expiry_date ASC, b.received_date ASC
-        LIMIT 1
-      ), p.unit_price) as batch_unit_price,
-      (
-        SELECT MIN(b.expiry_date) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND b.expiry_date IS NOT NULL AND b.expiry_date <> ''
-      ) as nearest_expiry
+      p.*,${TILL_QUOTE_COLUMNS}
     FROM products p
     WHERE p.is_active = 1 AND p.barcode = ?
     GROUP BY p.id
@@ -189,26 +183,7 @@ export function getQuickItems(): (Product & {
     .prepare(
       `
     SELECT
-      p.*,
-      COALESCE((
-        SELECT SUM(b.quantity) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
-      ), 0) as total_stock,
-      COALESCE((
-        SELECT b.selling_price FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0 AND b.selling_price IS NOT NULL
-          AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
-        ORDER BY
-          CASE WHEN b.expiry_date IS NULL OR b.expiry_date = '' THEN 1 ELSE 0 END,
-          b.expiry_date ASC, b.received_date ASC
-        LIMIT 1
-      ), p.unit_price) as batch_unit_price,
-      (
-        SELECT MIN(b.expiry_date) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND b.expiry_date IS NOT NULL AND b.expiry_date <> ''
-      ) as nearest_expiry,
+      p.*,${TILL_QUOTE_COLUMNS},
       COALESCE((
         SELECT SUM(d.quantity_sold) FROM product_sales_daily d
         WHERE d.product_id = p.id AND d.date >= date('now','localtime','-7 days')
@@ -237,26 +212,7 @@ export function getProductsWithStock(): (Product & {
     .prepare(
       `
     SELECT
-      p.*,
-      COALESCE((
-        SELECT SUM(b.quantity) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
-      ), 0) as total_stock,
-      COALESCE((
-        SELECT b.selling_price FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0 AND b.selling_price IS NOT NULL
-          AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
-        ORDER BY
-          CASE WHEN b.expiry_date IS NULL OR b.expiry_date = '' THEN 1 ELSE 0 END,
-          b.expiry_date ASC, b.received_date ASC
-        LIMIT 1
-      ), p.unit_price) as batch_unit_price,
-      (
-        SELECT MIN(b.expiry_date) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND b.expiry_date IS NOT NULL AND b.expiry_date <> ''
-      ) as nearest_expiry
+      p.*,${TILL_QUOTE_COLUMNS}
     FROM products p
     WHERE p.is_active = 1
     GROUP BY p.id
@@ -278,17 +234,13 @@ export function checkStockAvailability(productId: string): {
   const batches = db
     .prepare(
       `
-    SELECT id, quantity, expiry_date
-    FROM stock_batches
-    WHERE product_id = ? AND quantity > 0
-      -- The same definition of "sellable" that deductStockFEFO uses. Counting
-      -- expired batches here meant the pre-payment check passed and the commit
-      -- then failed on the same stock, which reads as a random refusal.
-      AND (expiry_date IS NULL OR expiry_date = '' OR expiry_date >= date('now','localtime'))
-    ORDER BY
-      CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN 1 ELSE 0 END,
-      expiry_date ASC,
-      received_date ASC
+    SELECT b.id, b.quantity, b.expiry_date
+    FROM stock_batches b
+    -- The same definition of "sellable" that deductStockFEFO uses. Counting
+    -- expired batches here meant the pre-payment check passed and the commit
+    -- then failed on the same stock, which reads as a random refusal.
+    WHERE ${sellableBatch('?')}
+    ORDER BY ${FEFO_ORDER}
   `
     )
     .all(productId) as { id: string; quantity: number; expiry_date: string | null }[]

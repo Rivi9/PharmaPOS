@@ -75,8 +75,11 @@ db.exec(`
   CREATE TABLE users (id TEXT PRIMARY KEY, full_name TEXT NOT NULL);
   CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT);
   CREATE TABLE products (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+  CREATE TABLE shifts (id TEXT PRIMARY KEY, status TEXT NOT NULL);
+  INSERT INTO shifts VALUES ('open', 'active'), ('closed', 'closed');
   CREATE TABLE sales (
     id TEXT PRIMARY KEY, receipt_number TEXT NOT NULL, user_id TEXT, customer_id TEXT,
+    shift_id TEXT NOT NULL,
     subtotal REAL, discount_amount REAL NOT NULL DEFAULT 0, tax_amount REAL NOT NULL DEFAULT 0,
     total REAL NOT NULL, payment_method TEXT NOT NULL, cash_received REAL, card_received REAL,
     change_given REAL, status TEXT NOT NULL, void_reason TEXT, voided_by TEXT, voided_at TEXT,
@@ -125,13 +128,14 @@ function sale(id, receipt, created, extra = {}) {
     customer_phone: null,
     void_reason: null,
     voided_by: null,
+    shift_id: 'open',
     ...extra
   }
   db.prepare(
     `INSERT INTO sales (id, receipt_number, user_id, customer_id, subtotal, discount_amount, tax_amount,
                         total, payment_method, cash_received, card_received, change_given, status,
-                        customer_name, customer_phone, void_reason, voided_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                        customer_name, customer_phone, void_reason, voided_by, shift_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     receipt,
@@ -150,6 +154,7 @@ function sale(id, receipt, created, extra = {}) {
     s.customer_phone,
     s.void_reason,
     s.voided_by,
+    s.shift_id,
     created.toISOString()
   )
 }
@@ -300,7 +305,7 @@ console.log('\nDates are the LOCAL calendar day of the sale')
   check('a malformed date is ignored', listSalesPage(db, { startDate: "today' OR 1=1" }).total, 5)
 }
 
-console.log('\nVoid: same day, completed, nothing refunded')
+console.log('\nVoid: same day, shift still open, completed, nothing refunded')
 {
   check('today, untouched', voidBlockReason(voidCheck(db, 's1')), null)
   check('yesterday', /Only today/.test(voidBlockReason(voidCheck(db, 's2'))), true)
@@ -398,6 +403,80 @@ console.log('\nDetail: lines, refunded quantities, refunds, and what can be done
   const f = getSaleDetail(db, 's5')
   check('refunded in full: nothing left', /already been refunded/.test(f.refund_blocked), true)
   check('missing sale', getSaleDetail(db, 'nope'), null)
+}
+
+console.log('\nVoid: refused once the shift the sale was rung up in is closed')
+{
+  sale('s6', 'R-2026-000006', later, { shift_id: 'closed' })
+  line('s6-a', 's6', 'p2', 2, 1000)
+  const blocked = voidBlockReason(voidCheck(db, 's6'))
+  check(
+    'the reason says so, and what to do',
+    blocked,
+    'This sale’s shift is closed — refund it instead'
+  )
+  const d = getSaleDetail(db, 's6')
+  check(
+    'the button agrees, and it can be refunded',
+    [d.void_blocked, d.refund_blocked],
+    [blocked, null]
+  )
+}
+
+console.log('\nOne product on two lines: each is refunded on its own')
+{
+  // 2 at 100 and 3 at 90, so taking the wrong line is visible in the money.
+  sale('s7', 'R-2026-000007', later, { subtotal: 470, total: 470, cash_received: 470 })
+  line('s7-a', 's7', 'p2', 2, 200, { product_name: 'Panadol' })
+  line('s7-b', 's7', 'p2', 3, 270, { product_name: 'Panadol' })
+  const perLine = () =>
+    getSaleDetail(db, 's7').items.map((i) => [i.id, i.refunded_quantity, i.refundable_quantity])
+
+  check('both lines can be refunded', perLine(), [
+    ['s7-a', 0, 2],
+    ['s7-b', 0, 3]
+  ])
+  const second = quoteRefund(db, 's7', [{ sale_item_id: 's7-b', product_id: 'p2', quantity: 3 }])
+  check(
+    'the second line, at its own price',
+    [second.amount, second.lines[0].sale_item_id],
+    [270, 's7-b']
+  )
+  check(
+    'both at once is the whole sale',
+    quoteRefund(db, 's7', [
+      { sale_item_id: 's7-a', product_id: 'p2', quantity: 2 },
+      { sale_item_id: 's7-b', product_id: 'p2', quantity: 3 }
+    ]).fully_refunded,
+    true
+  )
+  throws(
+    'no more than that line sold',
+    () => quoteRefund(db, 's7', [{ sale_item_id: 's7-a', product_id: 'p2', quantity: 3 }]),
+    /Cannot refund 3 of Panadol — only 2 remain/
+  )
+  throws(
+    'a line of another sale',
+    () => quoteRefund(db, 's7', [{ sale_item_id: 's3-a', product_id: 'p2', quantity: 1 }]),
+    /not part/
+  )
+
+  // Refunded before refunds named their line: always the first line's units.
+  refund('r3', 's7', [{ product_id: 'p2', quantity: 2 }], 200)
+  check('an old refund counts against the first line', perLine(), [
+    ['s7-a', 2, 0],
+    ['s7-b', 0, 3]
+  ])
+  refund('r4', 's7', [{ sale_item_id: 's7-b', product_id: 'p2', quantity: 1 }], 90)
+  check('a new one against the line it names', perLine(), [
+    ['s7-a', 2, 0],
+    ['s7-b', 1, 2]
+  ])
+  check(
+    'the rest of the second line finishes the sale',
+    quoteRefund(db, 's7', [{ sale_item_id: 's7-b', product_id: 'p2', quantity: 2 }]).fully_refunded,
+    true
+  )
 }
 
 console.log(`\n${pass} passed, ${failures.length} failed`)

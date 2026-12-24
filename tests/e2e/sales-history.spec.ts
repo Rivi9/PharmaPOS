@@ -2,7 +2,7 @@ import { test, expect, type Locator, type Page } from '@playwright/test'
 import { DatabaseSync } from 'node:sqlite'
 import { launchApp, ipc, ipcError, type LaunchedApp } from './helpers/app'
 import { bootToPos } from './helpers/flows'
-import { seedProduct, query, type SeededProduct } from './helpers/seed'
+import { seedProduct, query, tillVat, type SeededProduct } from './helpers/seed'
 
 let ctx: LaunchedApp
 
@@ -46,7 +46,7 @@ async function sell(
       discount_amount: discount,
       discount_type: discount > 0 ? 'fixed' : null,
       discount_value: discount,
-      tax_amount: 0,
+      tax_amount: tillVat(ctx.dbPath, [subtotal], discount),
       total,
       payment_method: method,
       cash_received: method === 'cash' ? total : 0,
@@ -190,6 +190,9 @@ test.describe('Sales screen', () => {
     await stepper.fill('3')
     await stepper.blur()
     await expect(dialog.getByTestId('refund-amount')).toHaveText('Rs. 270.00')
+    // Returned medicine is not put back on the shelf unless someone says so.
+    const restock = dialog.getByRole('switch', { name: 'Put the items back in stock' })
+    await expect(restock).not.toBeChecked()
     await dialog.getByLabel('Reason').fill('Customer returned unopened')
     await dialog.getByRole('button', { name: 'Refund Rs. 270.00' }).click()
 
@@ -210,7 +213,7 @@ test.describe('Sales screen', () => {
       cash_refunded: 270,
       reason: 'Customer returned unopened'
     })
-    expect(batchQty(p.batchId)).toBe(43)
+    expect(batchQty(p.batchId)).toBe(40)
     // The header used to ignore a partial refund: the sale stays 'completed'.
     await expect(header(ctx.page)).toContainText('Today Rs. 630.00')
     expect(await expectedCash(ctx.page)).toBe(5630)
@@ -225,6 +228,9 @@ test.describe('Sales screen', () => {
     await sheet.getByRole('button', { name: 'Refund', exact: true }).click()
     await dialog.getByRole('button', { name: 'Refund everything left' }).click()
     await expect(dialog.getByTestId('refund-amount')).toHaveText('Rs. 630.00')
+    // Off again for the next refund; switched on, these 7 do go back.
+    await expect(restock).not.toBeChecked()
+    await restock.click()
     await dialog.getByRole('button', { name: 'Refund Rs. 630.00' }).click()
     await expect(sheet.getByText('Refunded', { exact: true }).first()).toBeVisible()
     await expect(sheet.getByRole('button', { name: 'Refund', exact: true })).toBeDisabled()
@@ -232,6 +238,7 @@ test.describe('Sales screen', () => {
     await expect(saleRow(ctx.page, sale.receipt_number)).toContainText('Refunded')
     await expect(header(ctx.page)).toContainText('Today Rs. 0.00')
     expect(await expectedCash(ctx.page)).toBe(5000)
+    expect(batchQty(p.batchId)).toBe(47)
     expect(ctx.errors).toEqual([])
   })
 
@@ -262,6 +269,147 @@ test.describe('Sales screen', () => {
     await expect(sheet.getByTestId('sale-action-hint')).toContainText(/Only today/)
     await expect(sheet.getByRole('button', { name: 'Refund', exact: true })).toBeEnabled()
   })
+})
+
+/**
+ * Voiding lowered the expected cash of the shift that made the sale, even once
+ * that shift was closed and counted, while the money came out of the drawer open
+ * now — whose own expected figure never moved, so whoever closed it was "Short".
+ */
+test('a sale from a closed shift is refunded, not voided, and both drawers balance', async () => {
+  const { page } = ctx
+  await bootToPos(page) // float 5000
+  const p = seedProduct(ctx.dbPath, { unitPrice: 100, quantity: 50 })
+  const sale = await sell(page, p, 3)
+  const first = shiftId()
+  await ipc(page, `window.electron.endShift({ shiftId: '${first}', closingCash: 5300 })`)
+  await ipc(page, `window.electron.startShift({ openingCash: 1000 })`)
+  const second = shiftId()
+  expect(second).not.toBe(first)
+  await reloadToPos(page)
+
+  const voided = await ipc(
+    page,
+    `window.electron.void(${JSON.stringify({ userId: '', saleId: sale.sale_id, reason: 'x' })})`
+  )
+  expect(ipcError(voided)).toMatch(/This sale’s shift is closed — refund it instead/)
+  expect(batchQty(p.batchId)).toBe(47)
+
+  await openSalesPage(page)
+  await saleRow(page, sale.receipt_number).click()
+  const sheet = page.getByRole('dialog', { name: sale.receipt_number })
+  await expect(sheet.getByRole('button', { name: 'Void', exact: true })).toBeDisabled()
+  await expect(sheet.getByTestId('sale-action-hint')).toContainText(/shift is closed/)
+  await sheet.getByRole('button', { name: 'Refund', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: `Refund ${sale.receipt_number}` })
+  await dialog.getByRole('button', { name: 'Refund everything left' }).click()
+  await dialog.getByRole('button', { name: 'Refund Rs. 300.00' }).click()
+  await expect(page.getByText('Refunded Rs. 300.00')).toBeVisible()
+
+  const cash = (id: string): Promise<number> =>
+    page.evaluate((s) => window.electron.shifts.computeExpectedCash(s), id)
+  expect(await cash(second)).toBe(700) // paid from the drawer open now
+  expect(await cash(first)).toBe(5300) // the counted one is as it was
+})
+
+test('a refund bigger than the drawer warns, and waits for the matching price', async () => {
+  const { page } = ctx
+  await bootToPos(page)
+  const p = seedProduct(ctx.dbPath, { unitPrice: 2000, quantity: 50 })
+  const sale = await sell(page, p, 3) // drawer: 5000 + 6000
+  await ipc(
+    page,
+    `window.electron.shifts.recordCashMovement({ type: 'out', amount: 8000, reason: 'Bank' })`
+  ) // 3000 left
+
+  await openSalesPage(page)
+  await saleRow(page, sale.receipt_number).click()
+  await page
+    .getByRole('dialog', { name: sale.receipt_number })
+    .getByRole('button', { name: 'Refund', exact: true })
+    .click()
+  const dialog = page.getByRole('dialog', { name: `Refund ${sale.receipt_number}` })
+  const plus = dialog.getByRole('button', { name: 'Increase' })
+
+  await plus.click()
+  await expect(dialog.getByTestId('refund-amount')).toHaveText('Rs. 2000.00')
+  await expect(dialog.getByTestId('drawer-short')).toHaveCount(0)
+
+  // Hold the next quote back: Rs. 2000 is no longer the price of what is chosen.
+  await ctx.app.evaluate(({ ipcMain }) => {
+    const handlers = (
+      ipcMain as unknown as { _invokeHandlers: Map<string, (...a: unknown[]) => unknown> }
+    )._invokeHandlers
+    const real = handlers.get('sale:refundPreview')!
+    handlers.set('sale:refundPreview', async (...args) => {
+      await new Promise((r) => setTimeout(r, 1500))
+      return real(...args)
+    })
+  })
+  await plus.click()
+  await expect(dialog.getByRole('button', { name: /^Refund( Rs\.|$)/ })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Refund Rs. 2000.00' })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Refund Rs. 4000.00' })).toBeEnabled()
+
+  await expect(dialog.getByTestId('drawer-short')).toContainText(
+    'pays out Rs. 4000.00 in cash, but the drawer should only hold Rs. 3000.00'
+  )
+  await expect(dialog.getByTestId('drawer-short')).toBeInViewport({ ratio: 1 })
+  await dialog.getByRole('button', { name: 'Refund Rs. 4000.00' }).click()
+  await expect(page.getByText('Refunded Rs. 4000.00')).toBeVisible()
+})
+
+test('a product on two lines of a sale can be refunded from the second', async () => {
+  const { page } = ctx
+  await bootToPos(page)
+  const p = seedProduct(ctx.dbPath, { unitPrice: 100, quantity: 50 })
+  const line = (quantity: number): Record<string, unknown> => ({
+    product_id: p.productId,
+    product_name: p.name,
+    quantity,
+    unit_price: 100,
+    line_total: 100 * quantity
+  })
+  const sale = (await ipc(
+    page,
+    `window.electron.createSale(${JSON.stringify({
+      items: [line(2), line(3)],
+      subtotal: 500,
+      discount_amount: 0,
+      discount_type: null,
+      discount_value: 0,
+      tax_amount: 0,
+      total: 500,
+      payment_method: 'cash',
+      cash_received: 500,
+      card_received: 0,
+      change_given: 0
+    })})`
+  )) as { sale_id: string; receipt_number: string }
+  expect(batchQty(p.batchId)).toBe(45)
+
+  await openSalesPage(page)
+  await saleRow(page, sale.receipt_number).click()
+  const sheet = page.getByRole('dialog', { name: sale.receipt_number })
+  const dialog = page.getByRole('dialog', { name: `Refund ${sale.receipt_number}` })
+  await sheet.getByRole('button', { name: 'Refund', exact: true }).click()
+  await expect(dialog.getByRole('textbox', { name: /Refund quantity/ })).toHaveCount(2)
+  const second = dialog.getByRole('textbox', { name: /Refund quantity/ }).nth(1)
+  await second.fill('3')
+  await second.blur()
+  await dialog.getByRole('switch', { name: 'Put the items back in stock' }).click()
+  await dialog.getByRole('button', { name: 'Refund Rs. 300.00' }).click()
+  await expect(page.getByText('Refunded Rs. 300.00')).toBeVisible()
+  await expect(sheet.getByText('3 refunded')).toBeVisible()
+  expect(batchQty(p.batchId)).toBe(48)
+
+  // The first line is still whole, and finishes the sale.
+  await sheet.getByRole('button', { name: 'Refund', exact: true }).click()
+  await expect(dialog.getByRole('textbox', { name: /Refund quantity/ })).toHaveCount(1)
+  await dialog.getByRole('button', { name: 'Refund everything left' }).click()
+  await dialog.getByRole('button', { name: 'Refund Rs. 200.00' }).click()
+  await expect(page.getByText('Refunded Rs. 200.00')).toBeVisible()
+  expect(query(ctx.dbPath, 'SELECT status FROM sales')).toEqual([{ status: 'refunded' }])
 })
 
 test.describe('Sales screen for a cashier', () => {
