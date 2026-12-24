@@ -69,7 +69,7 @@ export function VoidSaleDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent keepOpenOnOutsideClick className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="text-xl">Void {receiptNumber}?</DialogTitle>
           <DialogDescription className="text-base">
