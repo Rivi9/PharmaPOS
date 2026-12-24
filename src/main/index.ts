@@ -27,7 +27,8 @@ import { logInfo, logError } from './services/logging/logger'
 import { initializeAutoUpdater } from './services/updates/auto-updater'
 import { IPC_CHANNELS } from './ipc/channels'
 import { pruneDeadSessions } from './ipc/session'
-import { withPermission } from './ipc/middleware'
+import { withPermission, actingUserId } from './ipc/middleware'
+import { logAudit } from './services/audit'
 import * as poleDisplay from './services/pole-display'
 import { discardPreviousDatabase, getDatabase } from './services/database'
 import { handleStartupFailure, openDatabaseAtStartup } from './startup'
@@ -302,15 +303,23 @@ function startApp(): void {
   // the same gate as SETTINGS_SET — it used to need no login at all.
   ipcMain.handle(IPC_CHANNELS.DISPLAY_CONNECT, async (event, { port, baudRate }) => {
     return withPermission(event, 'settings:update', async () => {
-      await poleDisplay.openDisplay(port, baudRate ?? 2400)
-      // Persist to settings
-      const db = getDatabase()
-      db.prepare(
-        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('display_port', ?, datetime('now'))"
-      ).run(port)
-      db.prepare(
-        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('display_baud_rate', ?, datetime('now'))"
-      ).run(String(baudRate ?? 2400))
+      const baud = baudRate ?? 2400
+      await poleDisplay.openDisplay(port, baud)
+      const before = poleDisplay.savedDisplay()
+      const save = getDatabase().prepare(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))"
+      )
+      save.run('display_port', port)
+      save.run('display_baud_rate', String(baud))
+      if (before?.port !== port || before?.baudRate !== baud) {
+        logAudit({
+          userId: actingUserId(event),
+          action: 'SETTINGS_UPDATED',
+          entityType: 'setting',
+          entityId: 'pole_display',
+          details: { from: before, to: { port, baudRate: baud } }
+        })
+      }
       return { success: true }
     })
   })

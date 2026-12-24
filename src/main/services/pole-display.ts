@@ -219,7 +219,7 @@ function cancelReconnect(): void {
 }
 
 /** The port saved in Settings, or null when this shop has no display. */
-function savedDisplay(): { port: string; baudRate: number } | null {
+export function savedDisplay(): { port: string; baudRate: number } | null {
   try {
     const read = getDatabase().prepare('SELECT value FROM settings WHERE key = ?')
     const value = (key: string): string | undefined =>

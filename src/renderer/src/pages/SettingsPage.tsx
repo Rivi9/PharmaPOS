@@ -284,11 +284,6 @@ export function SettingsPage(): React.JSX.Element {
     try {
       await window.electron.display.connect(displayPort, displayBaud)
       toast.success(`Connected to ${displayPort} at ${displayBaud} baud`)
-
-      // Persist to DB on successful connection
-      await window.electron.setSetting('display_port', displayPort)
-      await window.electron.setSetting('display_baud_rate', displayBaud.toString())
-
       await loadDisplayStatus()
     } catch (err) {
       toast.error('Could not connect to the display', { description: ipcErrorMessage(err) })
