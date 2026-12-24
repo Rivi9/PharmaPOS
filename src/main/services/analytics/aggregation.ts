@@ -1,5 +1,5 @@
 import { getDatabase } from '../database'
-import { localDateString, localDateOffset } from '../../../shared/dates'
+import { localDateString, localDateOffset, localDaysBetween } from '../../../shared/dates'
 import { rebuildProductSalesDaily } from './ledger'
 
 /**
@@ -7,10 +7,7 @@ import { rebuildProductSalesDaily } from './ledger'
  * This is the core analytics aggregation job that should run daily.
  *
  * Rebuilt from the sales ledger (./ledger.ts): local calendar date, net of VAT
- * and of the sale discount, with refunds subtracted — the same figures
- * createSale, the void and the refund maintain live. The previous SQL summed
- * completed lines only, so every run (and opening Analytics runs it for the past
- * week) quietly put partially refunded revenue back into the P&L.
+ * and of the sale discount, less the refunds paid that day.
  */
 export function aggregateDailySales(date?: string): { processed: number } {
   const db = getDatabase()
@@ -27,17 +24,11 @@ export function aggregateDailySales(date?: string): { processed: number } {
  * Run aggregation for a date range (useful for backfilling or historical corrections)
  */
 export function aggregateDateRange(startDate: string, endDate: string): { daysProcessed: number } {
-  const start = new Date(startDate)
-  const end = new Date(endDate)
-  let daysProcessed = 0
-
-  for (let d = start; d <= end; d.setDate(d.getDate() + 1)) {
-    const dateStr = localDateString(d)
-    aggregateDailySales(dateStr)
-    daysProcessed++
-  }
-
-  return { daysProcessed }
+  // The whole range in one pass. A pass per day read the sales table once per
+  // day, and Analytics runs this for the past week every time it opens.
+  const db = getDatabase()
+  db.transaction(() => rebuildProductSalesDaily(db, { start: startDate, end: endDate }))()
+  return { daysProcessed: localDaysBetween(startDate, endDate).length }
 }
 
 /**

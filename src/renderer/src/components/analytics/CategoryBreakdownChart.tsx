@@ -22,6 +22,7 @@ import {
 } from '@renderer/components/ui/empty'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { formatCurrency } from '@renderer/lib/calculations'
+import { cn } from '@renderer/lib/utils'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import type { CategoryBreakdown } from '@renderer/types/analytics'
 import { compactMoney, moneyTooltipFormatter } from './chart-helpers'
@@ -78,6 +79,9 @@ export function CategoryBreakdownChart({
   const sym = useSettingsStore((s) => s.settings.currency_symbol) || 'Rs.'
 
   const slices = toSlices(data)
+  // A category that refunded more than it sold is negative. It cannot be a slice of
+  // a ring, so it is only in the list, but it does count in the total.
+  const ring = slices.filter((s) => s.value > 0)
   const total = slices.reduce((sum, s) => sum + s.value, 0)
   const chartConfig: ChartConfig = Object.fromEntries(
     slices.map((s, i) => [s.key, { label: s.name, color: `var(--chart-${i + 1})` }])
@@ -87,7 +91,9 @@ export function CategoryBreakdownChart({
     <Card>
       <CardHeader>
         <CardTitle className="text-lg font-semibold">Category Breakdown</CardTitle>
-        <CardDescription>Sales by product category over the past week</CardDescription>
+        <CardDescription>
+          Net sales by product category over the last 7 days, after refunds
+        </CardDescription>
       </CardHeader>
       <CardContent>
         {isLoading ? (
@@ -114,53 +120,55 @@ export function CategoryBreakdownChart({
         ) : (
           <div className="@container">
             <div className="flex flex-col items-center gap-4 @md:min-h-[300px] @md:flex-row">
-              <ChartContainer
-                config={chartConfig}
-                className="aspect-square h-[240px] w-[240px] shrink-0"
-              >
-                <PieChart>
-                  <ChartTooltip
-                    cursor={false}
-                    content={
-                      <ChartTooltipContent
-                        hideLabel
-                        nameKey="key"
-                        formatter={moneyTooltipFormatter(chartConfig, sym)}
-                      />
-                    }
-                  />
-                  <Pie
-                    data={slices}
-                    dataKey="value"
-                    nameKey="key"
-                    innerRadius={68}
-                    outerRadius={110}
-                    paddingAngle={2}
-                  >
-                    <Label
-                      content={({ viewBox }) => {
-                        if (!viewBox || !('cx' in viewBox) || !('cy' in viewBox)) return null
-                        const cx = Number(viewBox.cx)
-                        const cy = Number(viewBox.cy)
-                        return (
-                          <text x={cx} y={cy} textAnchor="middle" dominantBaseline="middle">
-                            <tspan
-                              x={cx}
-                              y={cy - 10}
-                              className="fill-foreground text-xl font-semibold tabular-nums"
-                            >
-                              {compactMoney(total, sym)}
-                            </tspan>
-                            <tspan x={cx} y={cy + 14} className="fill-muted-foreground text-sm">
-                              Total
-                            </tspan>
-                          </text>
-                        )
-                      }}
+              {ring.length > 0 && (
+                <ChartContainer
+                  config={chartConfig}
+                  className="aspect-square h-[240px] w-[240px] shrink-0"
+                >
+                  <PieChart>
+                    <ChartTooltip
+                      cursor={false}
+                      content={
+                        <ChartTooltipContent
+                          hideLabel
+                          nameKey="key"
+                          formatter={moneyTooltipFormatter(chartConfig, sym)}
+                        />
+                      }
                     />
-                  </Pie>
-                </PieChart>
-              </ChartContainer>
+                    <Pie
+                      data={ring}
+                      dataKey="value"
+                      nameKey="key"
+                      innerRadius={68}
+                      outerRadius={110}
+                      paddingAngle={2}
+                    >
+                      <Label
+                        content={({ viewBox }) => {
+                          if (!viewBox || !('cx' in viewBox) || !('cy' in viewBox)) return null
+                          const cx = Number(viewBox.cx)
+                          const cy = Number(viewBox.cy)
+                          return (
+                            <text x={cx} y={cy} textAnchor="middle" dominantBaseline="middle">
+                              <tspan
+                                x={cx}
+                                y={cy - 10}
+                                className="fill-foreground text-xl font-semibold tabular-nums"
+                              >
+                                {compactMoney(total, sym)}
+                              </tspan>
+                              <tspan x={cx} y={cy + 14} className="fill-muted-foreground text-sm">
+                                Total
+                              </tspan>
+                            </text>
+                          )
+                        }}
+                      />
+                    </Pie>
+                  </PieChart>
+                </ChartContainer>
+              )}
 
               <ul className="flex w-full min-w-0 flex-1 flex-col gap-1">
                 {slices.map((s) => (
@@ -174,9 +182,14 @@ export function CategoryBreakdownChart({
                     />
                     <span className="min-w-0 flex-1 truncate">{s.name}</span>
                     <span className="text-sm text-muted-foreground tabular-nums">
-                      {s.percentage.toFixed(0)}%
+                      {s.value < 0 ? 'Refunds' : `${s.percentage.toFixed(0)}%`}
                     </span>
-                    <span className="w-28 text-right font-medium tabular-nums">
+                    <span
+                      className={cn(
+                        'w-28 text-right font-medium tabular-nums',
+                        s.value < 0 && 'text-destructive'
+                      )}
+                    >
                       {formatCurrency(s.value, sym)}
                     </span>
                   </li>
