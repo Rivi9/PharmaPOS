@@ -47,9 +47,8 @@ import { cn } from '@renderer/lib/utils'
 import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
 import { useConfirm } from '@renderer/hooks/useConfirm'
 import { usePermission } from '@renderer/hooks/usePermission'
+import { formatDisplayDate } from '../../../shared/dates'
 import { hasRealCustomerName } from '../../../shared/customers'
-
-const formatDate = (iso: string): string => new Date(iso).toLocaleDateString()
 
 interface Customer {
   id: string
@@ -435,7 +434,7 @@ export function CustomersPage(): React.JSX.Element {
                           )}
                         >
                           {c.visits} {c.visits === 1 ? 'visit' : 'visits'}
-                          {c.last_visit && ` · last ${formatDate(c.last_visit)}`}
+                          {c.last_visit && ` · last ${formatDisplayDate(c.last_visit)}`}
                         </span>
                       )}
                     </button>
@@ -488,7 +487,7 @@ export function CustomersPage(): React.JSX.Element {
                   </div>
                   <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
                     <CalendarDays className="size-4" />
-                    Customer since {formatDate(selected.created_at)}
+                    Customer since {formatDisplayDate(selected.created_at)}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -544,7 +543,7 @@ export function CustomersPage(): React.JSX.Element {
                 <StatTile label="Total spent" value={formatCurrency(selected.total_spent ?? 0)} />
                 <StatTile
                   label="Last visit"
-                  value={selected.last_visit ? formatDate(selected.last_visit) : '—'}
+                  value={selected.last_visit ? formatDisplayDate(selected.last_visit) : '—'}
                 />
               </dl>
             </section>
@@ -587,7 +586,7 @@ export function CustomersPage(): React.JSX.Element {
                           <div className="min-w-0">
                             <p className="font-medium">{sale.receiptNumber}</p>
                             <p className="flex items-center gap-2 text-sm text-muted-foreground">
-                              {formatDate(sale.createdAt)}
+                              {formatDisplayDate(sale.createdAt)}
                               <Badge variant="secondary" className="h-6 px-2.5 text-sm capitalize">
                                 {sale.paymentMethod}
                               </Badge>

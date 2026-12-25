@@ -9,7 +9,7 @@ import { playErrorBeep } from '@renderer/lib/error-beep'
 import { usePOSStore } from '@renderer/stores/posStore'
 import { SearchModal } from './SearchModal'
 import type { Product } from '@renderer/lib/types'
-import { daysUntil } from '../../../../shared/dates'
+import { daysUntil, formatDisplayDate } from '../../../../shared/dates'
 
 /** What the till does with a barcode scanned anywhere on the screen. */
 export interface ProductEntryHandle {
@@ -42,7 +42,7 @@ function warnIfExpiring(product: Product): void {
   if (!product.nearest_expiry) return
   const days = daysUntil(product.nearest_expiry)
   if (days === null || days > 30) return
-  const description = `Expiry ${product.nearest_expiry}`
+  const description = `Expiry ${formatDisplayDate(product.nearest_expiry)}`
   if (days < 0) {
     toast.error(`${product.name} is EXPIRED`, { description })
     return

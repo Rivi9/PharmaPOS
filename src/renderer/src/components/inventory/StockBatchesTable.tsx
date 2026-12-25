@@ -6,7 +6,7 @@ import { Button } from '@renderer/components/ui/button'
 import { Badge } from '@renderer/components/ui/badge'
 import { Pencil, Trash2, History, Boxes } from 'lucide-react'
 import type { StockBatch } from '@renderer/stores/inventoryStore'
-import { daysUntil } from '../../../../shared/dates'
+import { daysUntil, formatDisplayDate } from '../../../../shared/dates'
 import { InventoryDataTable } from './data-table'
 
 /** A batch row as the list query returns it, with its product's flags. */
@@ -22,14 +22,6 @@ interface StockBatchesTableProps {
   loading?: boolean
   /** A search is active — the empty state should say "no match". */
   searching?: boolean
-}
-
-/** A stored `YYYY-MM-DD` as a local date, for display. */
-function localDisplayDate(value: string): string {
-  // Rendered from the stored YYYY-MM-DD parts, not `new Date(value)`, which
-  // parses as UTC midnight and prints the previous day locally.
-  const [y, m, d] = value.slice(0, 10).split('-').map(Number)
-  return new Date(y, (m || 1) - 1, d || 1).toLocaleDateString()
 }
 
 export function StockBatchesTable({
@@ -100,7 +92,7 @@ export function StockBatchesTable({
           return (
             <span className="inline-flex items-center gap-2">
               <span className={isExpired || isExpiringSoon ? 'font-semibold' : ''}>
-                {localDisplayDate(expiryDate)}
+                {formatDisplayDate(expiryDate)}
               </span>
               {isExpired && <Badge variant="destructive">Expired</Badge>}
               {isExpiringSoon && !isExpired && (
@@ -118,12 +110,7 @@ export function StockBatchesTable({
       columnHelper.accessor('received_date', {
         header: 'Received',
         cell: (info) => {
-          const value = info.getValue()
-          // Same UTC trap as the expiry: a bare YYYY-MM-DD parsed with
-          // `new Date()` printed the day before the stock arrived.
-          return /^\d{4}-\d{2}-\d{2}$/.test(value)
-            ? localDisplayDate(value)
-            : new Date(value).toLocaleDateString()
+          return formatDisplayDate(info.getValue())
         }
       }),
       columnHelper.accessor('supplier_name', {

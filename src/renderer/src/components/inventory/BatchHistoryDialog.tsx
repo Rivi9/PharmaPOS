@@ -23,6 +23,7 @@ import { useAuthStore } from '@renderer/stores/authStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import type { StockBatch } from '@renderer/stores/inventoryStore'
+import { formatDisplayDate } from '../../../../shared/dates'
 
 interface Ledger {
   batch: {
@@ -50,17 +51,6 @@ interface Ledger {
 interface BatchHistoryDialogProps {
   batch: StockBatch | null
   onClose: () => void
-}
-
-/**
- * A stored date for display. A bare `YYYY-MM-DD` is read on the local calendar:
- * `new Date('2027-03-01')` is UTC midnight, which prints the previous day west
- * of UTC. Full timestamps (sales) are real instants and parse normally.
- */
-function displayDate(value: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
-  const date = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(value)
-  return date.toLocaleDateString()
 }
 
 /**
@@ -126,8 +116,8 @@ export function BatchHistoryDialog({ batch, onClose }: BatchHistoryDialogProps):
             <>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 {[
-                  ['Received', displayDate(b.received_date)],
-                  ['Expires', b.expiry_date ? displayDate(b.expiry_date) : '—'],
+                  ['Received', formatDisplayDate(b.received_date)],
+                  ['Expires', b.expiry_date ? formatDisplayDate(b.expiry_date) : '—'],
                   ['Cost each', formatCurrency(b.cost_price, currency)],
                   [
                     'Price each',
@@ -184,7 +174,7 @@ export function BatchHistoryDialog({ batch, onClose }: BatchHistoryDialogProps):
                               {row.receipt_number}
                             </TableCell>
                             <TableCell className="px-4">
-                              {new Date(row.created_at).toLocaleDateString()}
+                              {formatDisplayDate(row.created_at)}
                             </TableCell>
                             <TableCell className="px-4 text-right tabular-nums">
                               {row.quantity}

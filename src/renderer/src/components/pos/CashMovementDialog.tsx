@@ -94,7 +94,10 @@ export function CashMovementDialog({
     <Dialog open={open} onOpenChange={onClose}>
       {/* Header and action row fixed, middle scrolls — same layout as End Shift,
           so the Record button can never be pushed below a 768px-tall screen. */}
-      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+      <DialogContent
+        keepOpenOnOutsideClick
+        className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl"
+      >
         <DialogHeader className="shrink-0 border-b px-6 pt-6 pb-4">
           <DialogTitle className="text-2xl font-semibold">Cash In / Out</DialogTitle>
           <DialogDescription className="text-base">

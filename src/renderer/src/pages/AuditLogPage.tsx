@@ -40,6 +40,7 @@ import { DateRangeFilter } from '@renderer/components/audit/DateRangeFilter'
 import { useAuthStore } from '@renderer/stores/authStore'
 import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { cn } from '@renderer/lib/utils'
+import { formatDisplayDateTime } from '../../../shared/dates'
 
 interface AuditEntry {
   id: string
@@ -140,16 +141,8 @@ const ALL_ACTIONS = '__all__'
 
 const PAGE_SIZE = 50
 
-function formatTimestamp(ts: string): string {
-  return new Date(ts).toLocaleString('en-LK', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  })
-}
+/** With seconds: the order of entries within a minute can matter here. */
+const formatTimestamp = (ts: string): string => formatDisplayDateTime(ts, { seconds: true })
 
 /** The stored JSON as label / value pairs; text that is not an object is one pair. */
 function detailPairs(details: string | null): [string, unknown][] {
