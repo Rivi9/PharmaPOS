@@ -163,7 +163,10 @@ export function RefundDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !saving && onOpenChange(next)}>
-      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-2xl">
+      <DialogContent
+        keepOpenOnOutsideClick
+        className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 p-0 sm:max-w-2xl"
+      >
         <DialogHeader className="shrink-0 border-b px-6 pt-6 pb-4">
           <DialogTitle className="text-xl">Refund {detail.sale.receipt_number}</DialogTitle>
           <DialogDescription className="text-base">

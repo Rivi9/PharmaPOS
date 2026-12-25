@@ -33,6 +33,7 @@ import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
 import { useConfirm } from '@renderer/hooks/useConfirm'
 import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { cn } from '@renderer/lib/utils'
+import { usePermission } from '@renderer/hooks/usePermission'
 import type { User } from '@renderer/pages/UsersPage'
 
 interface UsersTableProps {
@@ -67,6 +68,9 @@ export function UsersTable({
   const [pwError, setPwError] = useState('')
   const [pwSaving, setPwSaving] = useState(false)
   const { confirm, notify, confirmProps } = useConfirm()
+  const canCreate = usePermission('users:create')
+  const canUpdate = usePermission('users:update')
+  const canDeactivate = usePermission('users:delete')
 
   const handleToggleActive = async (user: User): Promise<void> => {
     const ok = await confirm({
@@ -130,7 +134,9 @@ export function UsersTable({
                 <Users />
               </EmptyMedia>
               <EmptyTitle>No users yet</EmptyTitle>
-              <EmptyDescription>Tap Add User to create the first account.</EmptyDescription>
+              {canCreate && (
+                <EmptyDescription>Tap Add User to create the first account.</EmptyDescription>
+              )}
             </EmptyHeader>
           </Empty>
         ) : (
@@ -141,7 +147,9 @@ export function UsersTable({
                 <TableHead>Role</TableHead>
                 <TableHead>PIN</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead className="pr-4 text-right">Actions</TableHead>
+                {(canUpdate || canDeactivate) && (
+                  <TableHead className="pr-4 text-right">Actions</TableHead>
+                )}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -173,37 +181,43 @@ export function UsersTable({
                       {user.is_active ? 'Active' : 'Inactive'}
                     </Badge>
                   </TableCell>
-                  <TableCell className="pr-4">
-                    <div className="flex justify-end gap-2">
-                      <Button variant="outline" onClick={() => onEdit(user)}>
-                        <Pencil className="size-5" />
-                        Edit
-                      </Button>
-                      <Button variant="outline" onClick={() => openChangePassword(user)}>
-                        <KeyRound className="size-5" />
-                        Password
-                      </Button>
-                      {user.is_active ? (
-                        <Button
-                          variant="destructive"
-                          className="w-40"
-                          onClick={() => handleToggleActive(user)}
-                        >
-                          <UserX className="size-5" />
-                          Deactivate
-                        </Button>
-                      ) : (
-                        <Button
-                          variant="outline"
-                          className="w-40 text-success hover:text-success"
-                          onClick={() => handleToggleActive(user)}
-                        >
-                          <UserCheck className="size-5" />
-                          Reactivate
-                        </Button>
-                      )}
-                    </div>
-                  </TableCell>
+                  {(canUpdate || canDeactivate) && (
+                    <TableCell className="pr-4">
+                      <div className="flex justify-end gap-2">
+                        {canUpdate && (
+                          <>
+                            <Button variant="outline" onClick={() => onEdit(user)}>
+                              <Pencil className="size-5" />
+                              Edit
+                            </Button>
+                            <Button variant="outline" onClick={() => openChangePassword(user)}>
+                              <KeyRound className="size-5" />
+                              Password
+                            </Button>
+                          </>
+                        )}
+                        {!canDeactivate ? null : user.is_active ? (
+                          <Button
+                            variant="destructive"
+                            className="w-40"
+                            onClick={() => handleToggleActive(user)}
+                          >
+                            <UserX className="size-5" />
+                            Deactivate
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="outline"
+                            className="w-40 text-success hover:text-success"
+                            onClick={() => handleToggleActive(user)}
+                          >
+                            <UserCheck className="size-5" />
+                            Reactivate
+                          </Button>
+                        )}
+                      </div>
+                    </TableCell>
+                  )}
                 </TableRow>
               ))}
             </TableBody>
@@ -212,7 +226,7 @@ export function UsersTable({
       </div>
 
       <Dialog open={!!changePwUser} onOpenChange={() => setChangePwUser(null)}>
-        <DialogContent>
+        <DialogContent keepOpenOnOutsideClick>
           <DialogHeader>
             <DialogTitle className="text-xl">
               Change Password — {changePwUser?.full_name}

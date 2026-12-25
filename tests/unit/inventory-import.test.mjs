@@ -409,10 +409,80 @@ console.log('\nR1 — per-batch selling price')
 reset()
 r = importProductRows([H, row({ price: 25 })])
 check(
-  'the batch records the price it was brought in to sell at',
-  inv.__calls.batches[0]?.selling_price === 25,
+  'a batch at the product price is left blank, so it follows later price changes',
+  r.imported === 1 && inv.__calls.batches[0]?.selling_price === undefined,
   JSON.stringify(inv.__calls.batches[0])
 )
+
+console.log('\nRows with no barcode or SKU match on name, generic name and unit')
+const HG = H.concat(['Generic Name', 'Unit', 'Barcode'])
+const rowG = (o = {}) => row(o).concat([o.generic ?? '', o.unit ?? '', o.barcode ?? ''])
+const existing = (o = {}) => ({
+  id: 'e1',
+  name: 'Panadol  Tablets',
+  generic_name: 'Paracetamol',
+  unit: 'pcs',
+  barcode: null,
+  sku: null,
+  is_active: 1,
+  ...o
+})
+reset()
+inv.__existing.push(existing())
+r = importProductRows([HG, rowG({ name: ' panadol tablets ', generic: 'PARACETAMOL' })])
+check(
+  're-importing does not duplicate the product or its stock',
+  r.imported === 0 &&
+    r.errors.length === 0 &&
+    inv.__calls.products.length === 0 &&
+    inv.__calls.batches.length === 0 &&
+    r.skippedCount === 1 &&
+    r.skipped[0].matchedBy === 'name' &&
+    r.skipped[0].existingName === 'Panadol  Tablets',
+  JSON.stringify(r)
+)
+reset()
+inv.__existing.push(existing({ unit: 'piece', is_active: 0 }))
+r = importProductRows([HG, rowG({ name: 'Panadol Tablets', generic: 'Paracetamol' })])
+check(
+  'a form-made "piece" matches a sheet with no unit; discontinued is flagged',
+  r.imported === 0 && r.skipped[0]?.existingDiscontinued === true,
+  JSON.stringify(r)
+)
+for (const [label, over] of [
+  ['unit', { unit: 'box' }],
+  ['generic name', { generic: 'Ibuprofen' }],
+  ['barcode (rows with codes keep the code rules)', { barcode: '999' }]
+]) {
+  reset()
+  inv.__existing.push(existing())
+  r = importProductRows([HG, rowG({ name: 'Panadol Tablets', generic: 'Paracetamol', ...over })])
+  check(`a different ${label} imports`, r.imported === 1, JSON.stringify(r))
+}
+
+console.log('\nBad values are row errors, not an aborted import')
+const HR = H.concat(['Reorder Level', 'Reorder Qty'])
+const rowR = (o = {}) => row(o).concat([o.level ?? '', o.qty ?? ''])
+for (const [label, over, pattern] of [
+  ['negative price', { price: -5 }, /selling price cannot be negative/i],
+  ['out-of-range expiry year', { expiry: '2099-01-01' }, /too far in the future/i],
+  ['negative reorder level', { level: -1 }, /reorder level cannot be negative/i],
+  ['decimal reorder level', { level: 2.5 }, /reorder level must be a whole number/i],
+  ['decimal reorder quantity', { qty: 1.5 }, /reorder quantity must be a whole number/i],
+  ['implausible stock', { stock: 5_000_000 }, /quantity is implausibly large|stock/i],
+  ['over-long name', { name: 'x'.repeat(201) }, /too long/i]
+]) {
+  reset()
+  r = importProductRows([HR, rowR(), rowR({ name: 'Bad', ...over })])
+  check(
+    `${label} is reported with its row number`,
+    r.imported === 0 &&
+      inv.__calls.products.length === 0 &&
+      /^Row 3 /.test(r.errors[0] ?? '') &&
+      pattern.test(r.errors[0] ?? ''),
+    JSON.stringify(r.errors)
+  )
+}
 
 fs.rmSync(work, { recursive: true, force: true })
 

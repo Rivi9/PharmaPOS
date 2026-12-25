@@ -162,6 +162,8 @@ export const IPC_CHANNELS = {
   CUSTOMER_DELETE: 'customer:delete',
   CUSTOMER_ERASE: 'customer:erase',
   CUSTOMER_PURCHASE_HISTORY: 'customer:purchase-history',
+  CUSTOMER_REMOVED_BY_PHONE: 'customer:removedByPhone',
+  CUSTOMER_RESTORE: 'customer:restore',
   SHIFT_COMPUTE_EXPECTED_CASH: 'shift:compute-expected-cash',
   SHIFT_CASH_MOVEMENT: 'shift:cash-movement',
   SHIFT_CASH_MOVEMENTS: 'shift:cash-movements',

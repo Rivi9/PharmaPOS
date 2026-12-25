@@ -1,10 +1,15 @@
-import { eq, and, like, or, sql } from 'drizzle-orm'
+import { eq, and, or, sql } from 'drizzle-orm'
 import { getDb } from '../db/index'
 import { getDatabase } from './database'
 import { customers, sales, saleItems, products } from '../db/schema'
 import type { Customer } from '../db/schema'
 import { round2 } from '../../shared/money'
-import { normalisePhone, isValidCustomerPhone, CUSTOMER_NAME_MAX } from '../../shared/customers'
+import {
+  normalisePhone,
+  isValidCustomerPhone,
+  customerSearchPatterns,
+  CUSTOMER_NAME_MAX
+} from '../../shared/customers'
 
 export type { Customer }
 
@@ -29,11 +34,38 @@ export interface PurchaseHistoryEntry {
   items: { productName: string; quantity: number; lineTotal: number }[]
 }
 
-export function getCustomers(): Customer[] {
+const ERASED_NAME = 'Erased customer'
+
+/**
+ * Exactly what `eraseCustomer` leaves behind. An erased record is never listed,
+ * offered or restored: there is nobody left in it to restore.
+ */
+function isErased(c: Customer): boolean {
+  return (
+    c.isActive !== 1 &&
+    c.name === ERASED_NAME &&
+    !c.phone &&
+    !c.email &&
+    !c.address &&
+    !c.notes &&
+    !c.dateOfBirth
+  )
+}
+
+const NOT_ERASED = sql`NOT (${customers.name} = ${ERASED_NAME} AND ${customers.phone} IS NULL
+  AND ${customers.email} IS NULL AND ${customers.address} IS NULL
+  AND ${customers.notes} IS NULL AND ${customers.dateOfBirth} IS NULL)`
+
+/** Active customers, plus Removed (never Erased) ones when asked for. */
+function listed(includeRemoved: boolean): ReturnType<typeof eq> {
+  return includeRemoved ? or(eq(customers.isActive, 1), NOT_ERASED)! : eq(customers.isActive, 1)
+}
+
+export function getCustomers(includeRemoved = false): Customer[] {
   return getDb()
     .select()
     .from(customers)
-    .where(eq(customers.isActive, 1))
+    .where(listed(includeRemoved))
     .orderBy(customers.name)
     .all()
 }
@@ -83,35 +115,23 @@ export function findCheckoutCustomer(phone: string | null | undefined): {
 // sent; re-exported because the services and IPC handlers import it from here.
 export { normalisePhone }
 
-/**
- * Strip LIKE wildcards from a user's search term.
- *
- * `%` and `_` were passed straight into `like()`, so searching for `Nim%la`
- * matched names the operator never typed. Escaping them would need an `ESCAPE`
- * clause that Drizzle's `like()` does not emit, and neither character is
- * meaningful in a name or a phone number, so they are simply removed.
- *
- * A term made up entirely of wildcards therefore sanitises to nothing, which is
- * treated as "no filter" — the same as an empty search box. That is deliberate:
- * the alternative is a search that silently returns zero rows for input the
- * operator can see in the box.
- */
-function sanitiseSearch(value: string): string {
-  return value.replace(/[%_]/g, '')
-}
+export function searchCustomers(query: string, includeRemoved = false): Customer[] {
+  const term = query.trim()
+  if (!term) return getCustomers(includeRemoved)
 
-export function searchCustomers(query: string): Customer[] {
-  const term = sanitiseSearch(query).trim()
-  if (!term) return getCustomers()
-
-  const q = `%${term}%`
+  const { text, phone } = customerSearchPatterns(term)
   return getDb()
     .select()
     .from(customers)
     .where(
       and(
-        eq(customers.isActive, 1),
-        or(like(customers.name, q), like(customers.phone, q), like(customers.email, q))
+        listed(includeRemoved),
+        or(
+          sql`${customers.name} LIKE ${text} ESCAPE '\\'`,
+          sql`${customers.phone} LIKE ${text} ESCAPE '\\'`,
+          sql`${customers.phone} LIKE ${phone} ESCAPE '\\'`,
+          sql`${customers.email} LIKE ${text} ESCAPE '\\'`
+        )
       )
     )
     .orderBy(customers.name)
@@ -226,6 +246,7 @@ export function updateCustomer(id: string, data: Partial<CustomerData>): Custome
 
   const existing = getCustomerById(id)
   if (!existing) return null
+  if (isErased(existing)) throw new Error('An erased customer cannot be edited')
 
   // Only validate when one of the validated fields is actually being changed.
   // Rows imported before validation existed may hold a phone number this would
@@ -299,7 +320,7 @@ export function eraseCustomer(id: string): { salesScrubbed: number } {
 
     db.update(customers)
       .set({
-        name: 'Erased customer',
+        name: ERASED_NAME,
         phone: null,
         email: null,
         address: null,
@@ -321,6 +342,32 @@ export function deactivateCustomer(id: string): void {
     .set({ isActive: 0, updatedAt: new Date().toISOString() })
     .where(eq(customers.id, id))
     .run()
+}
+
+/** The Removed customer holding this number, if there is one to restore. */
+export function findRemovedByPhone(phone: string): Customer | null {
+  const normalised = normalisePhone(phone)
+  if (!normalised) return null
+  const holder =
+    getDb().select().from(customers).where(eq(customers.phone, normalised)).get() ?? null
+  return holder && holder.isActive !== 1 && !isErased(holder) ? holder : null
+}
+
+/** Undo a Remove. Sales rung up under the number meanwhile join their history. */
+export function restoreCustomer(id: string): Customer {
+  const existing = getCustomerById(id)
+  if (!existing) throw new Error('Customer not found')
+  if (isErased(existing)) throw new Error('An erased customer cannot be restored')
+
+  getDatabase().transaction(() => {
+    getDb()
+      .update(customers)
+      .set({ isActive: 1, updatedAt: new Date().toISOString() })
+      .where(eq(customers.id, id))
+      .run()
+    linkEarlierSales(id, existing.phone)
+  })()
+  return getCustomerById(id)!
 }
 
 /**
@@ -420,9 +467,8 @@ export function customerStatsFor(stats: Map<string, CustomerStats>, id: string):
 }
 
 // Backwards-compatible aliases for IPC handlers that reference old function names
-export function listCustomers(search?: string): Customer[] {
-  if (search && search.trim()) return searchCustomers(search.trim())
-  return getCustomers()
+export function listCustomers(search?: string, includeRemoved = false): Customer[] {
+  return searchCustomers(search ?? '', includeRemoved)
 }
 export const getCustomer = getCustomerById
 export const deleteCustomer = deactivateCustomer
