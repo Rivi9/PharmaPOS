@@ -24,7 +24,7 @@ export interface ProductEntryHandle {
    */
   undoIfOneScan: (code: string, typed: TypedBeforeScan) => Promise<boolean>
   /** Search the open Browse list for the code. */
-  searchList: (code: string) => void
+  searchList: (code: string, typed: TypedBeforeScan | null) => void
 }
 
 interface ProductEntryProps {
@@ -194,7 +194,10 @@ export function ProductEntry({
         await lookUp(oneScan ? typed.text + code : code.trim(), true)
       })
     },
-    searchList: openList
+    searchList: async (code, typed) => {
+      const oneScan = typed !== null && (await undoIfOneScan(code, typed))
+      openList(oneScan ? typed.text + code : code)
+    }
   }))
 
   return (

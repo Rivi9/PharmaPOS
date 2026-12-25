@@ -361,6 +361,9 @@ for (const delay of [3, 15]) {
       const search = page.getByRole('dialog').getByRole('searchbox')
       await expect(search).toBeFocused()
       await typeByHand('pan')
+      // Nobody pulls the trigger within a quarter second of typing. Any sooner and
+      // a busy test machine that stalls inside the code makes "pan" part of it.
+      await page.waitForTimeout(300)
       await scan(AMOX.code)
       await expect(search).toHaveValue(AMOX.code)
       await expect(page.getByRole('dialog').getByRole('button', { name: AMOX.name })).toBeVisible()
@@ -534,6 +537,16 @@ test.describe('the till by hand', () => {
       [PANADOL.name, 12],
       [AMOX.name, 1]
     ])
+  })
+
+  test('a scan that pauses in the Browse list searches for the whole code', async () => {
+    await button('Browse').click()
+    const search = page.getByRole('dialog').getByRole('searchbox')
+    await expect(search).toBeFocused()
+    await splitScan(AMOX.code, 3, 80)
+    await expect(search).toHaveValue(AMOX.code)
+    await expect(page.getByRole('dialog').getByRole('button', { name: AMOX.name })).toBeVisible()
+    await expectCart([])
   })
 
   test('a scan that pauses leaves the cash amount alone', async () => {

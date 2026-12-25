@@ -121,7 +121,7 @@ export function POSPage(): React.JSX.Element {
   const handleScan = (code: string, typed: TypedBeforeScan | null): void => {
     const dialogs = openDialogCount()
     if (dialogs === 1 && searchModalOpen) {
-      productEntry.current?.searchList(code)
+      productEntry.current?.searchList(code, typed)
       return
     }
     if (dialogs > 1 || (dialogs === 1 && !receiptPreviewOpen)) {
