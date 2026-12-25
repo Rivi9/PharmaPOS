@@ -23,8 +23,9 @@ import { usePermission } from '@renderer/hooks/usePermission'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import { cn } from '@renderer/lib/utils'
+import { formatDisplayDateTime } from '../../../../shared/dates'
 import type { SaleDetail } from '../../../../shared/sales-history'
-import { PAYMENT_LABELS, formatDateTime } from './sale-format'
+import { PAYMENT_LABELS } from './sale-format'
 import { SaleStatusBadge } from './SaleStatusBadge'
 import { VoidSaleDialog } from './VoidSaleDialog'
 import { RefundDialog } from './RefundDialog'
@@ -84,7 +85,7 @@ export function SaleDetailSheet({
           </div>
           <SheetDescription className="text-base">
             {sale
-              ? `${formatDateTime(sale.created_at)} · served by ${sale.cashier_name ?? 'unknown'}`
+              ? `${formatDisplayDateTime(sale.created_at)} · served by ${sale.cashier_name ?? 'unknown'}`
               : 'Loading…'}
           </SheetDescription>
         </SheetHeader>
@@ -119,7 +120,7 @@ export function SaleDetailSheet({
                 <section className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-base">
                   <p className="font-medium text-destructive">Voided</p>
                   <p className="text-muted-foreground">
-                    {sale.voided_at && formatDateTime(sale.voided_at)}
+                    {sale.voided_at && formatDisplayDateTime(sale.voided_at)}
                     {sale.voided_by_name && ` by ${sale.voided_by_name}`}
                     {sale.void_reason && ` — ${sale.void_reason}`}
                   </p>
@@ -141,8 +142,9 @@ export function SaleDetailSheet({
                   <TableBody>
                     {detail.items.map((item) => (
                       <TableRow key={item.id} className="hover:bg-transparent">
-                        <TableCell className="max-w-56 pl-4">
-                          <p className="truncate font-medium">{item.product_name}</p>
+                        <TableCell className="max-w-56 pl-4 whitespace-normal">
+                          {/* Wraps: the strength is at the end of the name. */}
+                          <p className="font-medium break-words">{item.product_name}</p>
                           {item.refunded_quantity > 0 && (
                             <p className="text-sm text-warning">
                               {item.refunded_quantity} refunded
@@ -211,7 +213,7 @@ export function SaleDetailSheet({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
                             <User className="size-4" />
-                            {formatDateTime(r.created_at)}
+                            {formatDisplayDateTime(r.created_at)}
                             {r.user_name && ` · ${r.user_name}`}
                           </span>
                           <span className="font-semibold tabular-nums">
