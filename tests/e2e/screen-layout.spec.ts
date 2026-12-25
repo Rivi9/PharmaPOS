@@ -329,6 +329,44 @@ test('an update sits in the header, can be put off, and keeps the install confir
   await expect(badge).toHaveCount(0)
 })
 
+test('End Shift stays on screen beside a backup warning and an update', async () => {
+  await bootToPos(page)
+  const db = new DatabaseSync(ctx.dbPath)
+  db.exec(
+    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('last_backup_error', 'disk full', datetime('now'))"
+  )
+  db.close()
+  await page.reload()
+  await page.setViewportSize({ width: 1024, height: 700 })
+  await expect(page.getByText('Backup failed')).toBeVisible()
+  await sendUpdate('update-downloaded')
+  await expectOnScreen(page.locator('header').getByRole('button', { name: 'Update ready' }))
+  await expectOnScreen(page.locator('header').getByRole('button', { name: 'Settings' }))
+  await expectOnScreen(button('End Shift'))
+  await expectOnScreen(page.getByText(/^Shift since/))
+})
+
+test('the product list shows its buttons at 1024', async () => {
+  await bootToPos(page)
+  seedAll()
+  await page.setViewportSize({ width: 1024, height: 700 })
+  await page.locator('aside').getByRole('button', { name: 'Inventory' }).click()
+  const row = page.getByRole('row').nth(1)
+  await expectOnScreen(row.getByRole('button', { name: 'Edit product' }))
+  await expectOnScreen(row.getByRole('button', { name: 'Delete product' }))
+  // On screen is not enough: the table scrolls inside a box of its own.
+  const cut = await row.getByRole('button', { name: 'Delete product' }).evaluate((el) => {
+    const right = el.getBoundingClientRect().right
+    for (let box = el.parentElement; box; box = box.parentElement) {
+      if (getComputedStyle(box).overflowX !== 'visible') {
+        if (right > box.getBoundingClientRect().right + 0.5) return true
+      }
+    }
+    return false
+  })
+  expect(cut).toBe(false)
+})
+
 test('a cashier only sees a quiet note about an update', async () => {
   await openPinScreen()
   for (const digit of '482913') await button(digit).click()

@@ -40,8 +40,8 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
 
   return (
     <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b bg-background px-4">
-      <div className="flex items-center gap-4">
-        <div className="flex items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-4">
+        <div className="flex shrink-0 items-center gap-2.5">
           <span className="grid size-9 place-items-center rounded-lg bg-primary text-primary-foreground">
             <Cross className="size-5" />
           </span>
@@ -49,7 +49,9 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
         </div>
 
         {currentShift && (
-          <div className="hidden items-center gap-2 sm:flex">
+          // One line high: a badge that does not fit wraps out of sight, so the
+          // notices on the right never push End Shift off a narrow till.
+          <div className="flex h-8 min-w-0 flex-1 flex-wrap items-center gap-2 overflow-hidden">
             <Badge
               variant="outline"
               className="h-8 gap-1.5 border-transparent bg-accent px-3 text-sm text-accent-foreground"
@@ -64,7 +66,7 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
         )}
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
         <BackupWarning onOpenSettings={canViewSettings ? onSettings : undefined} />
         {user && (
           <div className="hidden items-center gap-2.5 pr-1 sm:flex">
