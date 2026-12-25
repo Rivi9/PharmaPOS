@@ -7,6 +7,8 @@ import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import { usePermission } from '@renderer/hooks/usePermission'
+import { UpdateNotification } from '@renderer/components/UpdateNotification'
+import { parseStoredDate } from '../../../../shared/dates'
 
 interface HeaderProps {
   user: { full_name: string; role: string } | null
@@ -14,13 +16,8 @@ interface HeaderProps {
   onSettings: () => void
 }
 
-/** Parse a SQLite datetime string (UTC, no timezone marker) into a Date. */
-function parseSqliteDate(dt: string): Date {
-  return new Date(dt.includes('T') ? dt : dt.replace(' ', 'T') + 'Z')
-}
-
 function shiftStartTime(startedAt: string): string {
-  return parseSqliteDate(startedAt).toLocaleTimeString('en-US', {
+  return (parseStoredDate(startedAt) ?? new Date()).toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit'
   })
@@ -74,7 +71,7 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
                 {initials}
               </AvatarFallback>
             </Avatar>
-            <div className="leading-tight">
+            <div className="leading-tight max-xl:hidden">
               <p className="text-sm font-medium">{user.full_name}</p>
               <p className="text-xs text-muted-foreground capitalize">{user.role}</p>
             </div>
@@ -91,6 +88,9 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
             <TooltipContent>Settings</TooltipContent>
           </Tooltip>
         )}
+
+        {/* Right of the middle: toasts sit over the middle of the header. */}
+        <UpdateNotification />
 
         {currentShift && (
           <Button variant="destructive" onClick={onEndShift}>
