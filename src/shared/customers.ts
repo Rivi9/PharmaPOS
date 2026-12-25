@@ -4,6 +4,8 @@
  * before Complete Sale is pressed). One copy, so the two cannot disagree.
  */
 
+import { containsPattern } from './like'
+
 /**
  * Sri Lankan mobile/landline numbers, reduced to a single canonical form.
  *
@@ -21,6 +23,19 @@ export function normalisePhone(input: string | null | undefined): string | null 
   digits = digits.replace(/\D/g, '')
   if (digits.length === 9 && !digits.startsWith('0')) digits = '0' + digits
   return digits || null
+}
+
+/**
+ * The LIKE patterns for a Customers search box, to be used with `ESCAPE '\'`.
+ * `text` is what was typed, taken literally; `phone` is the same thing in the
+ * stored form when it looks like a number, so "077 123 4567" and
+ * "+94771234567" both find 0771234567.
+ */
+export function customerSearchPatterns(query: string): { text: string; phone: string } {
+  const term = query.trim()
+  const text = containsPattern(term)
+  const digits = /^[\d\s()+.-]+$/.test(term) ? normalisePhone(term) : null
+  return { text, phone: digits && digits.length >= 3 ? containsPattern(digits) : text }
 }
 
 /** A normalised number the Customers tab would accept: 10 digits starting with 0. */

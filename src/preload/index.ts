@@ -6,6 +6,7 @@ import type {
   SaleListRow,
   SalesPageQuery
 } from '../shared/sales-history'
+import type { OpenShift } from '../shared/shifts'
 
 const electronAPI = {
   // Auth
@@ -204,6 +205,11 @@ const electronAPI = {
     listLocal: (userId: string) => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_LIST_LOCAL, userId),
     deleteLocal: (userId: string, backupPath: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_DELETE_LOCAL, { userId, backupPath }),
+    // Both open a native dialog in the main process and resolve null when it is cancelled.
+    copyToFolder: (backupPath: string): Promise<{ path: string; sameDisk: boolean } | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_COPY_TO_FOLDER, { backupPath }),
+    chooseRestoreFile: (): Promise<{ path: string; name: string; size: number } | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_CHOOSE_RESTORE_FILE),
 
     driveAuth: (userId: string, accessToken: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_DRIVE_AUTH, { userId, accessToken }),
@@ -220,8 +226,16 @@ const electronAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_START, userId),
     schedulerStop: (userId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STOP, userId),
-    schedulerStatus: (userId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STATUS, userId)
+    schedulerStatus: (
+      userId: string
+    ): Promise<{
+      enabled: boolean
+      running: boolean
+      lastBackup: string | null
+      lastError: string | null
+      nextRun: string | null
+      recoveryKeyReplaced: boolean
+    }> => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STATUS, userId)
   },
 
   // Users
@@ -253,7 +267,10 @@ const electronAPI = {
     printReceipt: (data: unknown) => ipcRenderer.invoke(IPC_CHANNELS.PRINTER_PRINT_RECEIPT, data),
     printShiftReport: (data: unknown) =>
       ipcRenderer.invoke(IPC_CHANNELS.PRINTER_PRINT_SHIFT_REPORT, data),
-    openDrawer: () => ipcRenderer.invoke(IPC_CHANNELS.PRINTER_OPEN_DRAWER)
+    // `notConfigured` is only present when no printer was ever set up, so there is
+    // no drawer to open. A printer that is set up but not answering is a fault.
+    openDrawer: (): Promise<{ success: boolean; notConfigured?: true; error?: string }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.PRINTER_OPEN_DRAWER)
   },
 
   // Setup
@@ -265,7 +282,12 @@ const electronAPI = {
 
   // Customers
   customers: {
-    list: (search?: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_LIST, search),
+    list: (search?: string, includeRemoved?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_LIST, search, includeRemoved),
+    removedByPhone: (phone: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_REMOVED_BY_PHONE, phone),
+    restore: (userId: string, id: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_RESTORE, { userId, id }),
     get: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_GET, id),
     getByPhone: (phone: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_GET_BY_PHONE, phone),
     checkoutLookup: (phone: string) =>
@@ -304,7 +326,15 @@ const electronAPI = {
     recordCashMovement: (params: { type: 'in' | 'out'; amount: number; reason: string }) =>
       ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENT, params),
     cashMovements: (shiftId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENTS, shiftId)
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENTS, shiftId),
+    // Managers and administrators only; both reject for a cashier.
+    listOpen: (): Promise<OpenShift[]> => ipcRenderer.invoke(IPC_CHANNELS.SHIFT_LIST_OPEN),
+    closeForUser: (params: {
+      shiftId: string
+      closingCash: number
+      reason: string
+    }): Promise<{ success: true; expectedCash: number; cashDifference: number }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CLOSE_FOR_USER, params)
   },
 
   // Pole Display (serial COM port)

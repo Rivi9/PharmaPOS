@@ -19,6 +19,9 @@ export interface PrinterHandle {
   width: number
 }
 
+/** No printer has ever been set up on this till, so there is nothing to print to. */
+export class PrinterNotConfiguredError extends Error {}
+
 let storedConfig: PrinterConfig | null = null
 
 function loadConfigFromDb(): PrinterConfig {
@@ -40,12 +43,33 @@ function loadConfigFromDb(): PrinterConfig {
   }
 }
 
+/** Chosen in the wizard for a test print, but not saved (yet). */
+let hasUnsavedConfig = false
+
 export function initializePrinter(config?: PrinterConfig): void {
-  if (config) {
-    storedConfig = config
-    return
-  }
-  storedConfig = loadConfigFromDb()
+  storedConfig = config ?? loadConfigFromDb()
+  hasUnsavedConfig = config !== undefined
+}
+
+/**
+ * Whether anyone has set a printer up, not whether it is answering: a printer
+ * that is unplugged or out of paper is still configured.
+ *
+ * `loadConfigFromDb` cannot tell, because it fills in a USB printer when nothing
+ * is saved. Only `savePrinterConfig` writes `printer_interface`. (`printer_width`
+ * would not do: the receipt width can be set on its own in Settings.)
+ */
+function isPrinterConfigured(): boolean {
+  if (hasUnsavedConfig) return true
+  const row = getDatabase()
+    .prepare("SELECT value FROM settings WHERE key = 'printer_interface'")
+    .get() as { value: string | null } | undefined
+  return Boolean(row?.value)
+}
+
+/** The printer receipts go to at the moment, saved or not. */
+export function getActivePrinterConfig(): PrinterConfig {
+  return storedConfig ?? loadConfigFromDb()
 }
 
 export function getPrinterConfig(): PrinterConfig {
@@ -54,12 +78,11 @@ export function getPrinterConfig(): PrinterConfig {
 
 export function savePrinterConfig(config: PrinterConfig): void {
   const db = getDatabase()
-  const set = (key: string, value: string) =>
-    db
-      .prepare(
-        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))"
-      )
-      .run(key, value)
+  const set = (key: string, value: string): void => {
+    db.prepare(
+      "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))"
+    ).run(key, value)
+  }
 
   set('printer_type', config.type)
   set('printer_interface', config.interface)
@@ -68,24 +91,53 @@ export function savePrinterConfig(config: PrinterConfig): void {
   if (config.port) set('printer_port', config.port.toString())
   if (config.width) set('printer_width', config.width.toString())
   storedConfig = config
+  hasUnsavedConfig = false
 }
 
 // ── USB transport ─────────────────────────────────────────────────────────────
 
-async function sendUSB(vid: number, pid: number, data: Buffer): Promise<void> {
+/** How long the printer may go without accepting any data before we give up. */
+const USB_STALL_MS = 5000
+
+/**
+ * Data goes out in pieces this big, each with its own timeout. A long shift
+ * report can take a slow printer more than five seconds in all while printing
+ * perfectly well; one piece is about twenty lines, or a second of paper.
+ */
+const USB_CHUNK_BYTES = 1024
+
+/** Releasing is a call into the driver, and must not be able to hang either. */
+const USB_RELEASE_MS = 2000
+
+let usbQueue: Promise<unknown> = Promise.resolve()
+
+/**
+ * One job at a time. The drawer kick and the receipt can overlap, and both would
+ * share the same device object: the first to finish closed it under the other.
+ */
+function sendUSB(vid: number, pid: number, data: Buffer): Promise<void> {
+  const job = usbQueue.then(() => sendUSBNow(vid, pid, data))
+  usbQueue = job.catch(() => undefined)
+  return job
+}
+
+async function sendUSBNow(vid: number, pid: number, data: Buffer): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const device: any = usbLib.findByIds(vid, pid)
   if (!device) throw new Error(`USB printer not found (${vid}:${pid}). Is it plugged in?`)
 
   device.open()
 
-  // Prefer the interface with printer class (0x07); fall back to interface 0
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ifaces: any[] = device.interfaces ?? []
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const iface = ifaces.find((i: any) => i.descriptor.bInterfaceClass === 0x07) ?? device.interface(0)
-
+  let claimed: any = null
   try {
+    // Prefer the interface with printer class (0x07); fall back to interface 0
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const ifaces: any[] = device.interfaces ?? []
+    const iface =
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ifaces.find((i: any) => i.descriptor.bInterfaceClass === 0x07) ?? device.interface(0)
+
     // detachKernelDriver is not supported on Windows — skip it
     if (process.platform !== 'win32') {
       try {
@@ -95,27 +147,60 @@ async function sendUSB(vid: number, pid: number, data: Buffer): Promise<void> {
       }
     }
     iface.claim()
+    claimed = iface
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const endpoint: any = iface.endpoints.find((e: any) => e.direction === 'out')
     if (!endpoint) throw new Error('No bulk-OUT endpoint found on USB printer')
 
-    await new Promise<void>((resolve, reject) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      endpoint.transfer(data, (err: any) => (err ? reject(err) : resolve()))
-    })
-  } finally {
-    try {
-      iface.release(true, () => {})
-    } catch {
-      /* ignore */
+    // The library's default is no timeout at all: with the paper out or the cover
+    // open the printer stops accepting data, and End Shift waited for ever.
+    endpoint.timeout = USB_STALL_MS
+    for (let at = 0; at < data.length; at += USB_CHUNK_BYTES) {
+      await transfer(endpoint, data.subarray(at, at + USB_CHUNK_BYTES))
     }
+  } finally {
+    // Closing before the release has finished is refused by the library, and the
+    // device then stayed open and claimed.
+    if (claimed) await releaseInterface(claimed)
     try {
       device.close()
     } catch {
-      /* ignore */
+      /* unplugged mid-print: nothing left to close */
     }
   }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function transfer(endpoint: any, chunk: Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    endpoint.transfer(chunk, (err: (Error & { errno?: number }) | undefined) => {
+      if (!err) resolve()
+      else if (err.errno === usbLib.usb.LIBUSB_TRANSFER_TIMED_OUT) {
+        reject(
+          new Error(
+            'The printer is not accepting data. Check the paper, the cover and the power, then print again.'
+          )
+        )
+      } else reject(err)
+    })
+  })
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function releaseInterface(iface: any): Promise<void> {
+  return new Promise((resolve) => {
+    const giveUp = setTimeout(resolve, USB_RELEASE_MS)
+    const done = (): void => {
+      clearTimeout(giveUp)
+      resolve()
+    }
+    try {
+      iface.release(true, done)
+    } catch {
+      done()
+    }
+  })
 }
 
 // ── TCP transport ─────────────────────────────────────────────────────────────
@@ -168,7 +253,14 @@ export function getPrinter(): PrinterHandle {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (d.interfaces ?? []).some((i: any) => i.descriptor.bInterfaceClass === 0x07)
       )
-      if (!found) throw new Error('No USB printer detected. Check connection and WinUSB driver.')
+      if (!found) {
+        if (!isPrinterConfigured()) {
+          throw new PrinterNotConfiguredError(
+            'No printer has been set up. Choose one in Settings, under Printer.'
+          )
+        }
+        throw new Error('No USB printer detected. Check connection and WinUSB driver.')
+      }
       vid = found.deviceDescriptor.idVendor
       pid = found.deviceDescriptor.idProduct
     }

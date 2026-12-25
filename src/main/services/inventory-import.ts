@@ -1,5 +1,6 @@
 import { getDatabase } from './database'
 import * as inventory from './inventory'
+import { assertExpiryDate, assertMoney, assertName, assertQuantity } from './inventory-validation'
 
 /**
  * Excel catalogue import.
@@ -29,10 +30,14 @@ import * as inventory from './inventory'
 export interface SkippedRow {
   row: number
   name: string
-  /** Which code matched. Barcode is checked first, then SKU. */
-  matchedBy: 'barcode' | 'sku'
+  /**
+   * What matched. Barcode is checked first, then SKU; `name` (name, generic name
+   * and unit) is used only for a row that has neither code.
+   */
+  matchedBy: 'barcode' | 'sku' | 'name'
+  /** The matching barcode or SKU; empty for a `name` match. */
   code: string
-  /** The product already holding that code, which is left untouched. */
+  /** The matching product, which is left untouched. */
   existingName: string
   existingDiscontinued: boolean
 }
@@ -199,6 +204,41 @@ function endOfMonth(
   return { ok: true, value: toIsoDate(last) }
 }
 
+const squash = (value: string | null | undefined): string =>
+  String(value ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+
+/** A sheet with no unit imports as "pcs"; the product form's default is "piece". */
+const PIECES = new Set(['', 'pc', 'pcs', 'piece', 'pieces'])
+
+/** How a row with no barcode or SKU is recognised as a product already held. */
+function identityKey(name: string, generic?: string | null, unit?: string | null): string {
+  const u = squash(unit)
+  return JSON.stringify([squash(name), squash(generic), PIECES.has(u) ? 'pcs' : u])
+}
+
+/**
+ * The write's own value rules, run per row: left to the write, one bad value
+ * aborted the whole file with no row number.
+ */
+function valueError(entry: ParsedRow): string | null {
+  const p = entry.product
+  try {
+    assertName('Product name', p.name)
+    assertMoney('Cost price', p.cost_price)
+    assertMoney('Selling price', p.unit_price)
+    assertQuantity('Reorder level', p.reorder_level)
+    assertQuantity('Reorder quantity', p.reorder_qty)
+    assertQuantity('Quantity', entry.stock)
+    if (entry.stock > 0) assertExpiryDate(entry.expiry)
+    return null
+  } catch (error) {
+    return (error as Error).message.replace(/^./, (c) => c.toLowerCase())
+  }
+}
+
 interface ParsedRow {
   rowNum: number
   product: inventory.ProductData
@@ -271,10 +311,13 @@ export function importProductRows(sheetRows: unknown[][]): ImportOutcome {
   // a supplier sheet with ten new lines added was impossible. Such rows are now
   // skipped and listed: the existing product is left exactly as it is, and no
   // batch is added, since the sheet's stock figure cannot be told apart from
-  // stock already received.
+  // stock already received. A row with neither code is matched by name, generic
+  // name and unit, or every re-import duplicated it and doubled its stock.
   const byBarcode = new Map<string, { name: string; is_active: number }>()
   const bySku = new Map<string, { name: string; is_active: number }>()
+  const byIdentity = new Map<string, { name: string; is_active: number }>()
   for (const p of inventory.listProductCodes()) {
+    byIdentity.set(identityKey(p.name, p.generic_name, p.unit), p)
     if (p.barcode) byBarcode.set(p.barcode, p)
     if (p.sku) bySku.set(p.sku, p)
   }
@@ -297,12 +340,18 @@ export function importProductRows(sheetRows: unknown[][]): ImportOutcome {
     // problem in them must not block the rest of the file.
     const barcode = str(row, 'barcode')
     const sku = str(row, 'sku')
+    const identity =
+      !barcode && !sku
+        ? byIdentity.get(identityKey(name, str(row, 'generic_name'), str(row, 'unit')))
+        : undefined
     const match =
       barcode && byBarcode.has(barcode)
         ? { matchedBy: 'barcode' as const, code: barcode, product: byBarcode.get(barcode)! }
         : sku && bySku.has(sku)
           ? { matchedBy: 'sku' as const, code: sku, product: bySku.get(sku)! }
-          : null
+          : identity
+            ? { matchedBy: 'name' as const, code: '', product: identity }
+            : null
     if (match) {
       skipped.push({
         row: rowNum,
@@ -436,7 +485,7 @@ export function importProductRows(sheetRows: unknown[][]): ImportOutcome {
       seenSkus.set(sku, rowNum)
     }
 
-    parsed.push({
+    const entry: ParsedRow = {
       rowNum,
       stock,
       expiry,
@@ -455,7 +504,13 @@ export function importProductRows(sheetRows: unknown[][]): ImportOutcome {
         unit: str(row, 'unit') || 'pcs',
         track_expiry: trackExpiry
       }
-    })
+    }
+    const invalid = valueError(entry)
+    if (invalid) {
+      errors.push(`Row ${rowNum} "${name.slice(0, 60)}": ${invalid}`)
+      continue
+    }
+    parsed.push(entry)
   }
 
   // Reported once rather than once per row, like the missing Name column.
@@ -524,9 +579,8 @@ export function importProductRows(sheetRows: unknown[][]): ImportOutcome {
           product_id: created.id,
           quantity: entry.stock,
           cost_price: entry.product.cost_price,
-          // Per-batch selling price, so a later price change does not rewrite
-          // what this stock was brought in to sell at.
-          selling_price: entry.product.unit_price,
+          // No selling_price: the sheet has one price, the product's, and a
+          // batch with none follows it when it changes.
           expiry_date: entry.expiry ?? undefined,
           batch_number: entry.batchNumber,
           supplier_id: entry.product.supplier_id

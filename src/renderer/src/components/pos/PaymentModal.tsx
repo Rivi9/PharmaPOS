@@ -99,7 +99,8 @@ async function openCashDrawer(): Promise<void> {
   let reason: string
   try {
     const result = await window.electron.printer.openDrawer()
-    if (result?.success !== false) return
+    // No printer was ever set up here, so there is no drawer on it to open.
+    if (result?.success !== false || result.notConfigured) return
     reason = ipcErrorMessage(result.error, 'The printer did not respond')
   } catch (err) {
     reason = ipcErrorMessage(err, 'The printer did not respond')

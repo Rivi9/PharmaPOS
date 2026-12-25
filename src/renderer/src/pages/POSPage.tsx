@@ -12,7 +12,7 @@ import { ScrollArea } from '@renderer/components/ui/scroll-area'
 import { usePOSStore } from '@renderer/stores/posStore'
 import { useProductStore } from '@renderer/stores/productStore'
 import { useKeyboardShortcuts } from '@renderer/hooks/useKeyboardShortcuts'
-import { useBarcodeScanner } from '@renderer/hooks/useBarcodeScanner'
+import { useBarcodeScanner, type TypedBeforeScan } from '@renderer/hooks/useBarcodeScanner'
 import { useScanBoxFocus } from '@renderer/hooks/useScanBoxFocus'
 import { useCustomerDisplay } from '@renderer/hooks/useCustomerDisplay'
 import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
@@ -118,19 +118,20 @@ export function POSPage(): React.JSX.Element {
    * question or an amount half entered: the scan must not touch it, nor change
    * the cart behind it.
    */
-  const handleScan = (code: string): void => {
+  const handleScan = (code: string, typed: TypedBeforeScan | null): void => {
     const dialogs = openDialogCount()
     if (dialogs === 1 && searchModalOpen) {
       productEntry.current?.searchList(code)
       return
     }
     if (dialogs > 1 || (dialogs === 1 && !receiptPreviewOpen)) {
+      if (typed) void productEntry.current?.undoIfOneScan(code, typed)
       toast.warning('Scan ignored. Finish or close this window first.', { id: 'scan-ignored' })
       playErrorBeep()
       return
     }
     if (receiptPreviewOpen) handleReceiptClose()
-    productEntry.current?.scan(code)
+    productEntry.current?.scan(code, typed)
   }
   useBarcodeScanner(handleScan, scanBox)
   useScanBoxFocus(scanBox)

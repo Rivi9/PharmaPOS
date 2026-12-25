@@ -4,6 +4,7 @@ import { eq, and, count } from 'drizzle-orm'
 import { getDb } from '../../db/index'
 import { users } from '../../db/schema'
 import type { User } from '../../db/schema'
+import { clearLoginLock } from './login-throttle'
 
 const SALT_ROUNDS = 10
 
@@ -164,6 +165,9 @@ export async function updateUser(id: string, data: UpdateUserData): Promise<void
   updates.updatedAt = new Date().toISOString()
 
   getDb().update(users).set(updates).where(eq(users.id, id)).run()
+
+  // Being locked out is usually why the PIN or password is being reset.
+  if (data.pin_code !== undefined || data.password !== undefined) clearLoginLock(id)
 }
 
 /**
@@ -184,6 +188,7 @@ export async function changeUserPassword(id: string, newPassword: string): Promi
     .set({ passwordHash, updatedAt: new Date().toISOString() })
     .where(eq(users.id, id))
     .run()
+  clearLoginLock(id)
 }
 
 /**

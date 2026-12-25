@@ -8,6 +8,7 @@ import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import { usePermission } from '@renderer/hooks/usePermission'
 import { UpdateNotification } from '@renderer/components/UpdateNotification'
+import { BackupWarning } from './BackupWarning'
 import { parseStoredDate } from '../../../../shared/dates'
 
 interface HeaderProps {
@@ -64,6 +65,7 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
       </div>
 
       <div className="flex items-center gap-2">
+        <BackupWarning onOpenSettings={canViewSettings ? onSettings : undefined} />
         {user && (
           <div className="hidden items-center gap-2.5 pr-1 sm:flex">
             <Avatar className="size-9">

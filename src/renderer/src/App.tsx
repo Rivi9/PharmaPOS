@@ -51,7 +51,7 @@ function AppScreens(): React.JSX.Element {
     /**
      * Recover the session after a reload (L7).
      *
-     * Ctrl+R — the default Electron menu is still installed — wiped the auth
+     * Ctrl+R in development, or the page reloading after a crash, wiped the auth
      * store and dropped the cashier at the login screen mid-sale, with a
      * part-rung basket. The main-process session survives a reload because it is
      * keyed to the webContents, so it is asked rather than assumed, and the open

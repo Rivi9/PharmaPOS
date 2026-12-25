@@ -106,6 +106,10 @@ export const IPC_CHANNELS = {
   BACKUP_RECOVERY_KEY: 'backup:recovery-key',
   BACKUP_SCHEDULER_STATUS: 'backup:scheduler-status',
 
+  // Backup - USB stick or another folder
+  BACKUP_COPY_TO_FOLDER: 'backup:copy-to-folder',
+  BACKUP_CHOOSE_RESTORE_FILE: 'backup:choose-restore-file',
+
   // Users - Management
   USER_LIST: 'user:list',
   USER_GET: 'user:get',
@@ -162,9 +166,13 @@ export const IPC_CHANNELS = {
   CUSTOMER_DELETE: 'customer:delete',
   CUSTOMER_ERASE: 'customer:erase',
   CUSTOMER_PURCHASE_HISTORY: 'customer:purchase-history',
+  CUSTOMER_REMOVED_BY_PHONE: 'customer:removedByPhone',
+  CUSTOMER_RESTORE: 'customer:restore',
   SHIFT_COMPUTE_EXPECTED_CASH: 'shift:compute-expected-cash',
   SHIFT_CASH_MOVEMENT: 'shift:cash-movement',
   SHIFT_CASH_MOVEMENTS: 'shift:cash-movements',
+  SHIFT_LIST_OPEN: 'shift:list-open',
+  SHIFT_CLOSE_FOR_USER: 'shift:close-for-user',
 
   // App lifecycle
   APP_CLOSE_REQUESTED: 'app:close-requested',

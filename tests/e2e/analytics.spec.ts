@@ -117,9 +117,26 @@ test('a refund today for an old sale leaves its day alone, and today goes below 
   await expect(main.getByText('More returned than sold')).toBeVisible()
   await expect(main.getByText('10 more units returned than sold')).toBeVisible()
   await expect(main.getByText('Per sale', { exact: true })).toBeVisible()
-  // Seven days on the axis, today included, and not one skipped.
+  // Seven days on the axis, today included: not one skipped, and none running
+  // into the next, on the narrowest till as well.
   const axis = main.locator('.recharts-xAxis-tick-labels .recharts-cartesian-axis-tick-value')
-  await expect(axis).toHaveCount(7)
+  for (const width of [1366, 1024]) {
+    await ctx.app.evaluate(({ BrowserWindow }, w) => {
+      const window = BrowserWindow.getAllWindows()[0]
+      window.unmaximize()
+      window.setContentSize(w, 700)
+    }, width)
+    await expect.poll(() => ctx.page.evaluate(() => window.innerWidth)).toBe(width)
+    await expect(axis).toHaveCount(7)
+    await expect
+      .poll(() =>
+        axis.evaluateAll((labels) => {
+          const boxes = labels.map((label) => label.getBoundingClientRect())
+          return Math.min(...boxes.slice(1).map((box, i) => box.left - boxes[i].right))
+        })
+      )
+      .toBeGreaterThan(4)
+  }
   await expect(axis.first()).toHaveText(
     formatDisplayDate(localDateOffset(-6)).replace(/ \d{4}$/, '')
   )

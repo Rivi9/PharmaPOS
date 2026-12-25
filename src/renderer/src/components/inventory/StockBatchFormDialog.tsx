@@ -30,9 +30,11 @@ import {
 } from '@renderer/components/ui/select'
 import { SearchCombobox } from '@renderer/components/common/search-combobox'
 import { ProductOption } from '@renderer/components/common/product-option'
+import { enterMovesToNextField } from './enter-to-next'
 import { DatePickerInput, FormNumberInput } from './form-controls'
+import type { ListedBatch } from './StockBatchesTable'
 import type { StockBatch, Product, Supplier } from '@renderer/stores/inventoryStore'
-import { localDateString } from '../../../../shared/dates'
+import { daysUntil, localDateString } from '../../../../shared/dates'
 
 const stockBatchSchema = z.object({
   product_id: z.string().min(1, 'Product is required'),
@@ -53,7 +55,10 @@ const stockBatchSchema = z.object({
   cost_price: z
     .number({ error: 'Enter the cost price' })
     .positive('Cost price must be more than 0 — enter what this stock cost to buy'),
-  selling_price: z.union([z.number().min(0), z.nan()]).optional(),
+  // NaN is the emptied box.
+  selling_price: z
+    .union([z.number().min(0, 'Selling price cannot be negative'), z.nan()])
+    .nullish(),
   expiry_date: z.string().optional(),
   received_date: z.string().optional(),
   supplier_id: z.string().optional()
@@ -61,10 +66,12 @@ const stockBatchSchema = z.object({
 
 type StockBatchFormData = z.infer<typeof stockBatchSchema>
 
+type SubmittedBatch = Omit<StockBatchFormData, 'selling_price'> & { selling_price: number | null }
+
 interface StockBatchFormDialogProps {
   open: boolean
   onClose: () => void
-  onSubmit: (data: StockBatchFormData) => Promise<void>
+  onSubmit: (data: SubmittedBatch) => Promise<void>
   batch?: StockBatch | null
   products: Product[]
   suppliers: Supplier[]
@@ -77,6 +84,19 @@ function productLabel(product: Pick<Product, 'name' | 'sku'>): string {
 
 /** Cap on rows rendered at once — enough to browse, safe with a large catalogue. */
 const MAX_SUGGESTIONS = 100
+
+/** Select items cannot have an empty value, so "no supplier" needs one. */
+const NONE = '__none'
+
+const newReceipt = (): Partial<StockBatchFormData> => ({
+  product_id: '',
+  batch_number: '',
+  expiry_date: '',
+  supplier_id: '',
+  // Local calendar date (M21) — toISOString() is the UTC date, which dated
+  // stock received after midnight local as the previous day.
+  received_date: localDateString()
+})
 
 export function StockBatchFormDialog({
   open,
@@ -103,14 +123,17 @@ export function StockBatchFormDialog({
     formState: { errors, isSubmitting }
   } = useForm<StockBatchFormData>({
     resolver: zodResolver(stockBatchSchema),
-    defaultValues: {
-      // Local calendar date (M21) — toISOString() is the UTC date, which dated
-      // stock received after midnight local as the previous day.
-      received_date: localDateString()
-    }
+    defaultValues: newReceipt()
   })
 
+  const [submitError, setSubmitError] = useState('')
+  // Whether the chosen product needs an expiry date.
+  const [tracksExpiry, setTracksExpiry] = useState(false)
+
+  // Reset on every open, so values abandoned with Cancel and the old error do
+  // not come back.
   useEffect(() => {
+    if (!open) return
     if (batch) {
       reset({
         product_id: batch.product_id,
@@ -122,6 +145,7 @@ export function StockBatchFormDialog({
         received_date: batch.received_date,
         supplier_id: batch.supplier_id || ''
       })
+      setTracksExpiry((batch as ListedBatch).track_expiry !== 0)
       // Pre-fill the search box with the existing product name. The page only
       // holds one page of products, so fall back to the name on the batch row.
       const existing = products.find((p) => p.id === batch.product_id)
@@ -133,18 +157,27 @@ export function StockBatchFormDialog({
       chosenLabel.current = label || null
       setProductSearch(label)
     } else {
-      reset({ received_date: localDateString() })
+      reset(newReceipt())
+      setTracksExpiry(false)
       chosenLabel.current = null
       setProductSearch('')
     }
-  }, [batch, reset, products])
+    // `products` only labels the batch being edited; a reload of it must not
+    // throw away what is being typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, batch, reset])
 
-  const [submitError, setSubmitError] = useState('')
+  // The error belongs to this opening of the form; the next one starts clean.
+  const close = (): void => {
+    setSubmitError('')
+    onClose()
+  }
 
   const handleFormSubmit = async (data: StockBatchFormData): Promise<void> => {
     setSubmitError('')
     if (!batch && data.quantity < 1) {
       setError('quantity', { message: 'Quantity must be at least 1' })
+      handleInvalid()
       return
     }
     // Enforced here rather than in the zod schema because it is conditional on
@@ -153,19 +186,31 @@ export function StockBatchFormDialog({
       setSubmitError('Say why the quantity changed — it is recorded as a stock adjustment')
       return
     }
+    // Removing an existing date is refused like receiving without one.
+    if (tracksExpiry && !data.expiry_date && (!batch || batch.expiry_date)) {
+      setError('expiry_date', { message: 'Enter the expiry date printed on the pack' })
+      handleInvalid()
+      return
+    }
     try {
-      await onSubmit(data)
+      // An emptied selling price is NaN here: null means "use the product price".
+      await onSubmit({
+        ...data,
+        selling_price: Number.isFinite(data.selling_price) ? Number(data.selling_price) : null
+      })
     } catch (err) {
       // Keep the user's input on screen. The form used to reset
       // unconditionally, so a duplicate barcode blanked everything
       // with no message shown anywhere.
       setSubmitError((err as Error)?.message || 'Could not save')
-      return
     }
-    reset()
-    chosenLabel.current = null
-    setProductSearch('')
   }
+
+  // A failed submit is never silent, even when the bad field is scrolled away.
+  const handleInvalid = (): void => setSubmitError('Not saved. Check the highlighted fields.')
+
+  const expiry = watch('expiry_date')
+  const expired = !!expiry && (daysUntil(expiry) ?? 0) < 0
 
   const supplierId = watch('supplier_id')
 
@@ -198,6 +243,7 @@ export function StockBatchFormDialog({
     const label = productLabel(product)
     chosenLabel.current = label
     setProductSearch(label)
+    setTracksExpiry(product.track_expiry !== 0)
   }
 
   // A barcode scanner types the code and Enter. Pick the product whose barcode
@@ -210,8 +256,11 @@ export function StockBatchFormDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-2xl">
+    <Dialog open={open} onOpenChange={close}>
+      <DialogContent
+        className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-2xl"
+        keepOpenOnOutsideClick
+      >
         <DialogHeader className="border-b p-6 pr-16">
           <DialogTitle className="text-xl font-semibold">
             {batch ? 'Edit Stock Batch' : 'Receive Stock'}
@@ -224,7 +273,7 @@ export function StockBatchFormDialog({
         </DialogHeader>
 
         <form
-          onSubmit={handleSubmit(handleFormSubmit)}
+          onSubmit={handleSubmit(handleFormSubmit, handleInvalid)}
           className="flex min-h-0 flex-1 flex-col"
           noValidate
         >
@@ -246,6 +295,7 @@ export function StockBatchFormDialog({
                   onQueryChange={(q) => {
                     setProductSearch(q)
                     chosenLabel.current = null
+                    setTracksExpiry(false)
                     setValue('product_id', '', { shouldValidate: false })
                   }}
                   fetchItems={fetchProducts}
@@ -271,9 +321,15 @@ export function StockBatchFormDialog({
               </Field>
 
               <div className="grid grid-cols-2 gap-5">
-                <Field>
+                <Field data-invalid={!!errors.batch_number}>
                   <FieldLabel htmlFor="batch_number">Batch Number</FieldLabel>
-                  <Input id="batch_number" autoComplete="off" {...register('batch_number')} />
+                  <Input
+                    id="batch_number"
+                    autoComplete="off"
+                    onKeyDown={enterMovesToNextField}
+                    {...register('batch_number')}
+                  />
+                  <FieldError errors={[errors.batch_number]} />
                 </Field>
 
                 <Field data-invalid={!!errors.quantity}>
@@ -367,13 +423,16 @@ export function StockBatchFormDialog({
                   <FieldError errors={[errors.selling_price]} />
                 </Field>
 
-                <Field>
-                  <FieldLabel htmlFor="expiry_date">Expiry Date</FieldLabel>
+                <Field data-invalid={!!errors.expiry_date}>
+                  <FieldLabel htmlFor="expiry_date">
+                    Expiry Date {tracksExpiry && <span className="text-destructive">*</span>}
+                  </FieldLabel>
                   <Controller
                     control={control}
                     name="expiry_date"
-                    render={({ field }) => (
+                    render={({ field, fieldState }) => (
                       <DatePickerInput
+                        aria-invalid={fieldState.invalid}
                         id="expiry_date"
                         value={field.value}
                         onChange={field.onChange}
@@ -384,6 +443,12 @@ export function StockBatchFormDialog({
                       />
                     )}
                   />
+                  {expired && (
+                    <FieldDescription className="font-medium text-warning">
+                      This date has passed — the stock is recorded but cannot be sold.
+                    </FieldDescription>
+                  )}
+                  <FieldError errors={[errors.expiry_date]} />
                 </Field>
 
                 <Field>
@@ -406,18 +471,21 @@ export function StockBatchFormDialog({
                 <Field>
                   <FieldLabel htmlFor="supplier_id">Supplier</FieldLabel>
                   <Select
-                    value={supplierId}
-                    onValueChange={(value) => setValue('supplier_id', value)}
+                    value={supplierId || NONE}
+                    onValueChange={(value) => setValue('supplier_id', value === NONE ? '' : value)}
                   >
                     <SelectTrigger id="supplier_id" className="w-full">
-                      <SelectValue placeholder="Select supplier" />
+                      <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {suppliers.map((sup) => (
-                        <SelectItem key={sup.id} value={sup.id}>
-                          {sup.name}
-                        </SelectItem>
-                      ))}
+                      <SelectItem value={NONE}>None</SelectItem>
+                      {suppliers
+                        .filter((sup) => sup.is_active || sup.id === batch?.supplier_id)
+                        .map((sup) => (
+                          <SelectItem key={sup.id} value={sup.id}>
+                            {sup.name}
+                          </SelectItem>
+                        ))}
                     </SelectContent>
                   </Select>
                 </Field>
@@ -434,7 +502,7 @@ export function StockBatchFormDialog({
           </div>
 
           <DialogFooter className="border-t p-4 sm:justify-end">
-            <Button type="button" variant="outline" size="lg" onClick={onClose}>
+            <Button type="button" variant="outline" size="lg" onClick={close}>
               Cancel
             </Button>
             <Button type="submit" size="lg" className="min-w-44" disabled={isSubmitting}>

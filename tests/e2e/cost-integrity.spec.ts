@@ -372,7 +372,7 @@ test.describe('low stock', () => {
 })
 
 test.describe('stock batches tab', () => {
-  test('"Show sold out" lists depleted batches, marked as sold out', async () => {
+  test('"Show empty batches" lists depleted batches, marked as sold out', async () => {
     await seedRaw(
       ctx.dbPath,
       [{ id: 'so', name: 'Loratadine 10mg', cost: 8 }],
@@ -389,7 +389,7 @@ test.describe('stock batches tab', () => {
     await expect(table.getByText('so-live')).toBeVisible()
     await expect(table.getByText('so-empty')).toHaveCount(0)
 
-    await ctx.page.getByLabel('Show sold out').click()
+    await ctx.page.getByLabel('Show empty batches').click()
     const soldOutRow = table.getByRole('row').filter({ hasText: 'so-empty' })
     await expect(soldOutRow).toBeVisible()
     await expect(soldOutRow.getByText('Sold out')).toBeVisible()

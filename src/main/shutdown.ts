@@ -1,5 +1,6 @@
 import { closeDatabase } from './services/database'
-import { stopBackupScheduler } from './services/backup/scheduler'
+import { clearWorkFiles } from './services/backup/paths'
+import { shutDownBackups } from './services/backup/scheduler'
 import * as poleDisplay from './services/pole-display'
 import { logInfo } from './services/logging/logger'
 
@@ -33,9 +34,11 @@ export function runShutdownCleanup(): void {
   if (cleanupDone) return
   cleanupDone = true
   logInfo('Shutting down')
-  stopBackupScheduler()
+  shutDownBackups()
   // Fire-and-forget: the serial close is async and the process is going away
   // either way, so a stuck port must not hold up the exit.
   poleDisplay.closeDisplay().catch(() => {})
   closeDatabase()
+  // A backup or restore cut short by the exit leaves an unencrypted database here.
+  clearWorkFiles()
 }
