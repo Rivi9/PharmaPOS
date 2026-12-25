@@ -7,6 +7,7 @@ import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import { usePermission } from '@renderer/hooks/usePermission'
+import { BackupWarning } from './BackupWarning'
 
 interface HeaderProps {
   user: { full_name: string; role: string } | null
@@ -67,6 +68,7 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
       </div>
 
       <div className="flex items-center gap-2">
+        <BackupWarning onOpenSettings={canViewSettings ? onSettings : undefined} />
         {user && (
           <div className="hidden items-center gap-2.5 pr-1 sm:flex">
             <Avatar className="size-9">

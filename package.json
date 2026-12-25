@@ -44,7 +44,6 @@
     "csv-parse": "^7.0.2",
     "csv-stringify": "^6.6.0",
     "drizzle-orm": "^0.45.2",
-    "extract-zip": "^2.0.1",
     "googleapis": "^171.2.0",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.7",

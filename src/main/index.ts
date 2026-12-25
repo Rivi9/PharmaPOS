@@ -18,36 +18,38 @@ interface SaleData {
   change_given?: number
   currency?: string
 }
-import { initializeDatabase, migrateDatabaseOnly } from './services/database'
 import { registerIpcHandlers } from './ipc/handlers'
 import { initializeAggregationJob } from './jobs/aggregation'
-import { startBackupScheduler, stopBackupScheduler } from './services/backup/scheduler'
+import { startBackupScheduler } from './services/backup/scheduler'
 import { confirmClose, isCloseConfirmed, runShutdownCleanup } from './shutdown'
 import { initializeErrorTracking, setupGlobalErrorHandlers } from './services/logging/error-handler'
 import { logInfo, logError } from './services/logging/logger'
 import { initializeAutoUpdater } from './services/updates/auto-updater'
 import { IPC_CHANNELS } from './ipc/channels'
 import { pruneDeadSessions } from './ipc/session'
-import { withPermission } from './ipc/middleware'
+import { withPermission, actingUserId } from './ipc/middleware'
+import { logAudit } from './services/audit'
 import * as poleDisplay from './services/pole-display'
-import { getDatabase } from './services/database'
+import { discardPreviousDatabase, getDatabase } from './services/database'
+import { handleStartupFailure, openDatabaseAtStartup } from './startup'
+import { squirrelHook } from './squirrel-command'
+import { applyAppMenu } from './app-menu'
+import { guardRenderer, type RendererGuard } from './renderer-guard'
 
 /**
  * Squirrel.Windows runs the installed executable with a `--squirrel-*` argument
- * at install, update and uninstall. Those runs must not open a window, and they
- * are the right moment to bring the database schema up to date — so the first
- * time the pharmacy opens the new version, the migration has already happened.
+ * at install, update and uninstall. Those runs must not open a window, or the
+ * app would briefly launch in full during every install and update.
  *
- * Nothing handled these before, so the app briefly launched a full window during
- * every install and update.
+ * They must not touch the database either. `--squirrel-updated` runs while the
+ * old version is still open and selling; upgrading the schema there changed it
+ * underneath that version. The upgrade happens at the first real launch instead.
  *
  * Returns true when this process was an installer hook and should exit.
  */
 function handleSquirrelEvent(): boolean {
-  if (process.platform !== 'win32' || process.argv.length < 2) return false
-
-  const command = process.argv[1]
-  if (!command.startsWith('--squirrel')) return false
+  const command = squirrelHook(process.argv, process.platform)
+  if (!command) return false
 
   // Update.exe lives one directory above the versioned app folder.
   const updateExe = resolve(process.execPath, '..', '..', 'Update.exe')
@@ -63,18 +65,10 @@ function handleSquirrelEvent(): boolean {
   switch (command) {
     case '--squirrel-install':
     case '--squirrel-updated':
-      // Migrate first: a failure here must not stop the install, because the
-      // startup path re-checks and will surface the error to the operator.
-      try {
-        migrateDatabaseOnly()
-      } catch (error) {
-        logError('Install-time database migration failed', error as Error)
-      }
       runUpdate(['--createShortcut', exeName])
       break
 
     case '--squirrel-uninstall':
-      // Never migrate on the way out.
       runUpdate(['--removeShortcut', exeName])
       break
 
@@ -107,6 +101,7 @@ setupGlobalErrorHandlers()
 // The close-confirmed flag lives in ./shutdown so the updater can release it
 // too — see the comment there.
 let mainWindowRef: BrowserWindow | null = null
+let rendererGuard: RendererGuard | null = null
 
 // Log app start
 logInfo('Application starting', {
@@ -126,7 +121,8 @@ function createWindow(): BrowserWindow {
     ...(process.platform === 'linux' ? { icon: join(__dirname, '../../resources/icon.png') } : {}),
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
-      sandbox: false
+      sandbox: false,
+      devTools: !app.isPackaged
     }
   })
 
@@ -153,9 +149,17 @@ function createWindow(): BrowserWindow {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.whenReady().then(() => {
-  // Initialize database
-  initializeDatabase()
+app.whenReady().then(startApp).catch(handleStartupFailure)
+
+/**
+ * Everything up to and including the window. A throw in here means there is
+ * nothing to show, and is reported by `handleStartupFailure`.
+ */
+function startApp(): void {
+  applyAppMenu()
+
+  // Open the database and bring its schema up to date
+  openDatabaseAtStartup()
 
   // Register IPC handlers
   registerIpcHandlers()
@@ -190,6 +194,8 @@ app.whenReady().then(() => {
 
   const mainWindow = createWindow()
   mainWindowRef = mainWindow
+  const guard = guardRenderer(mainWindow)
+  rendererGuard = guard
 
   // Second launch attempt — bring the running till forward instead of starting
   // a rival process. Without this the operator sees nothing happen and taps again.
@@ -207,10 +213,17 @@ app.whenReady().then(() => {
   // The renderer sends APP_CONFIRM_CLOSE when the user completes End Shift
   // (or when there is no active shift). Only then do we allow the app to exit.
   mainWindow.on('close', (event) => {
-    if (!isCloseConfirmed()) {
-      event.preventDefault()
-      mainWindow.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
+    if (isCloseConfirmed()) return
+    event.preventDefault()
+    if (guard.isUnreachable()) {
+      // Nobody is left to confirm. The shift stays open for the next launch.
+      logInfo('Closing a window that no longer responds')
+      confirmClose()
+      mainWindow.destroy()
+      return
     }
+    mainWindow.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
+    guard.probe()
   })
 
   ipcMain.on(IPC_CHANNELS.APP_CONFIRM_CLOSE, () => {
@@ -220,10 +233,11 @@ app.whenReady().then(() => {
 
   // Used after a database restore. app.exit() bypasses `before-quit`, so the
   // End-Shift guard cannot trap us here — the database has already been closed
-  // and swapped by restoreBackup(), and continuing to run would be unsafe.
+  // and swapped by restoreBackup(), and continuing to run would be unsafe. It
+  // bypasses the cleanup too, so that is called directly.
   ipcMain.on(IPC_CHANNELS.APP_RELAUNCH, () => {
     confirmClose()
-    stopBackupScheduler()
+    runShutdownCleanup()
     app.relaunch()
     app.exit(0)
   })
@@ -289,15 +303,23 @@ app.whenReady().then(() => {
   // the same gate as SETTINGS_SET — it used to need no login at all.
   ipcMain.handle(IPC_CHANNELS.DISPLAY_CONNECT, async (event, { port, baudRate }) => {
     return withPermission(event, 'settings:update', async () => {
-      await poleDisplay.openDisplay(port, baudRate ?? 2400)
-      // Persist to settings
-      const db = getDatabase()
-      db.prepare(
-        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('display_port', ?, datetime('now'))"
-      ).run(port)
-      db.prepare(
-        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('display_baud_rate', ?, datetime('now'))"
-      ).run(String(baudRate ?? 2400))
+      const baud = baudRate ?? 2400
+      await poleDisplay.openDisplay(port, baud)
+      const before = poleDisplay.savedDisplay()
+      const save = getDatabase().prepare(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))"
+      )
+      save.run('display_port', port)
+      save.run('display_baud_rate', String(baud))
+      if (before?.port !== port || before?.baudRate !== baud) {
+        logAudit({
+          userId: actingUserId(event),
+          action: 'SETTINGS_UPDATED',
+          entityType: 'setting',
+          entityId: 'pole_display',
+          details: { from: before, to: { port, baudRate: baud } }
+        })
+      }
       return { success: true }
     })
   })
@@ -323,15 +345,26 @@ app.whenReady().then(() => {
     return poleDisplay.getStatus()
   })
 
-  // Initialize auto-updater
-  initializeAutoUpdater(mainWindow)
+  // Initialize auto-updater. The till sells without it, so a failure is only logged.
+  try {
+    initializeAutoUpdater(mainWindow)
+  } catch (error) {
+    logError('Could not start the auto-updater', error as Error)
+  }
+
+  // Started, so a database that was just restored works.
+  try {
+    discardPreviousDatabase()
+  } catch (error) {
+    logError('Could not remove the previous database', error as Error)
+  }
 
   app.on('activate', function () {
     // On macOS it's common to re-create a window in the app when the
     // dock icon is clicked and there are no other windows open.
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
-})
+}
 
 // Quit when all windows are closed, except on macOS. There, it's common
 // for applications and their menu bar to stay active until the user quits
@@ -348,15 +381,16 @@ app.on('window-all-closed', () => {
 // If closingConfirmed is true, the window is already destroyed — just run cleanup.
 app.on('before-quit', (event) => {
   if (!isCloseConfirmed()) {
-    event.preventDefault()
     const win = mainWindowRef
-    if (win && !win.isDestroyed()) {
+    if (win && !win.isDestroyed() && !rendererGuard?.isUnreachable()) {
+      event.preventDefault()
       win.show()
       win.focus()
       win.webContents.send(IPC_CHANNELS.APP_CLOSE_REQUESTED)
     } else {
-      // No window to restore — nothing we can do, allow quit
+      // No window, or a dead one — nobody is left to confirm, so allow the quit.
       confirmClose()
+      runShutdownCleanup()
     }
     return
   }

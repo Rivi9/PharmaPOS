@@ -205,6 +205,11 @@ const electronAPI = {
     listLocal: (userId: string) => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_LIST_LOCAL, userId),
     deleteLocal: (userId: string, backupPath: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_DELETE_LOCAL, { userId, backupPath }),
+    // Both open a native dialog in the main process and resolve null when it is cancelled.
+    copyToFolder: (backupPath: string): Promise<{ path: string; sameDisk: boolean } | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_COPY_TO_FOLDER, { backupPath }),
+    chooseRestoreFile: (): Promise<{ path: string; name: string; size: number } | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_CHOOSE_RESTORE_FILE),
 
     driveAuth: (userId: string, accessToken: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_DRIVE_AUTH, { userId, accessToken }),
@@ -221,8 +226,16 @@ const electronAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_START, userId),
     schedulerStop: (userId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STOP, userId),
-    schedulerStatus: (userId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STATUS, userId)
+    schedulerStatus: (
+      userId: string
+    ): Promise<{
+      enabled: boolean
+      running: boolean
+      lastBackup: string | null
+      lastError: string | null
+      nextRun: string | null
+      recoveryKeyReplaced: boolean
+    }> => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STATUS, userId)
   },
 
   // Users

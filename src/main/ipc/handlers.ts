@@ -240,7 +240,7 @@ export function registerIpcHandlers(): void {
   /**
    * Who this renderer is signed in as, according to the main process.
    *
-   * A reload — Ctrl+R, and the default Electron menu is still installed — wiped
+   * A reload (a crashed page, or Ctrl+R in development) wiped
    * the renderer's auth store and dropped the cashier back to the login screen
    * mid-sale (L7). The main-process session is keyed to the webContents, which a
    * reload does not destroy, so it is still valid: the renderer can simply ask.

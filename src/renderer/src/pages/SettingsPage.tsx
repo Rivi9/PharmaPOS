@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { toast } from 'sonner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@renderer/components/ui/tabs'
 import {
@@ -61,6 +61,7 @@ import { NumberInput } from '@renderer/components/common/number-input'
 import { PrinterSetupWizard } from '@renderer/components/settings/PrinterSetupWizard'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { useAuthStore } from '@renderer/stores/authStore'
+import { useSettingsTabStore } from '@renderer/stores/settingsTabStore'
 import { useConfirm } from '@renderer/hooks/useConfirm'
 import { useThemeStore, type ThemePreference } from '@renderer/hooks/useTheme'
 import {
@@ -83,6 +84,8 @@ import {
   Monitor,
   KeyRound,
   Copy,
+  Usb,
+  FolderOpen,
   CheckCircle2,
   AlertCircle
 } from 'lucide-react'
@@ -101,6 +104,8 @@ interface SchedulerStatus {
   lastBackup: string | null
   lastError: string | null
   nextRun: string | null
+  /** A new recovery key was made on this computer and has not been written down yet. */
+  recoveryKeyReplaced: boolean
 }
 
 interface PortInfo {
@@ -166,7 +171,8 @@ export function SettingsPage(): React.JSX.Element {
     running: false,
     lastBackup: null,
     lastError: null,
-    nextRun: null
+    nextRun: null,
+    recoveryKeyReplaced: false
   })
   const [restoreTarget, setRestoreTarget] = useState<string | null>(null)
   const [restorePassword, setRestorePassword] = useState('')
@@ -278,11 +284,6 @@ export function SettingsPage(): React.JSX.Element {
     try {
       await window.electron.display.connect(displayPort, displayBaud)
       toast.success(`Connected to ${displayPort} at ${displayBaud} baud`)
-
-      // Persist to DB on successful connection
-      await window.electron.setSetting('display_port', displayPort)
-      await window.electron.setSetting('display_baud_rate', displayBaud.toString())
-
       await loadDisplayStatus()
     } catch (err) {
       toast.error('Could not connect to the display', { description: ipcErrorMessage(err) })
@@ -335,7 +336,7 @@ export function SettingsPage(): React.JSX.Element {
     if (!user?.id) return
     try {
       const status = await window.electron.backup.schedulerStatus(user.id)
-      setSchedulerStatus(status as SchedulerStatus)
+      setSchedulerStatus(status)
     } catch (err) {
       console.warn('Failed to load scheduler status:', err)
     }
@@ -353,11 +354,25 @@ export function SettingsPage(): React.JSX.Element {
     if (value === 'backup') handleBackupTabOpen()
   }
 
+  // The backup warning in the header opens this page on the Backup tab.
+  const openRequestedTab = useEffectEvent((tab: string) => {
+    useSettingsTabStore.getState().requestTab(null)
+    handleTabChange(tab)
+  })
+  const requestedTab = useSettingsTabStore((s) => s.requestedTab)
+  useEffect(() => {
+    if (requestedTab) openRequestedTab(requestedTab)
+  }, [requestedTab])
+
   const handleShowRecoveryKey = async (): Promise<void> => {
     if (!user?.id) return
     try {
-      const result = await window.electron.backup.recoveryKey(user.id)
-      setRecoveryKey((result as { key: string }).key)
+      const { key, replaced } = (await window.electron.backup.recoveryKey(user.id)) as {
+        key: string
+        replaced: boolean
+      }
+      setRecoveryKey(key)
+      if (replaced) setSchedulerStatus((prev) => ({ ...prev, recoveryKeyReplaced: true }))
     } catch (err) {
       toast.error('Could not show the recovery key', { description: ipcErrorMessage(err) })
     }
@@ -385,6 +400,35 @@ export function SettingsPage(): React.JSX.Element {
       toast.error('Backup failed', { description: ipcErrorMessage(err) })
     } finally {
       setBackupBusy(false)
+      void loadSchedulerStatus()
+    }
+  }
+
+  const handleCopyBackup = async (backupPath: string): Promise<void> => {
+    setBackupBusy(true)
+    try {
+      const copy = await window.electron.backup.copyToFolder(backupPath)
+      if (!copy) return
+      if (copy.sameDisk) {
+        toast.warning('Backup copied, but to the same disk as PharmaPOS', {
+          description: 'If that disk fails, both copies are lost. Use a USB drive as well.'
+        })
+      } else {
+        toast.success('Backup copied and checked', { description: copy.path })
+      }
+    } catch (err) {
+      toast.error('Could not copy the backup', { description: ipcErrorMessage(err) })
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  const handleRestoreFromFile = async (): Promise<void> => {
+    try {
+      const file = await window.electron.backup.chooseRestoreFile()
+      if (file) openRestoreDialog(file.path)
+    } catch (err) {
+      toast.error('Could not open that file', { description: ipcErrorMessage(err) })
     }
   }
 
@@ -848,6 +892,16 @@ export function SettingsPage(): React.JSX.Element {
                     <strong> different</strong> machine you need the recovery key below — write it
                     down and keep it somewhere other than this computer.
                   </p>
+                  {schedulerStatus.recoveryKeyReplaced && (
+                    <Alert className="border-warning/40 bg-warning-muted">
+                      <AlertCircle className="text-warning" />
+                      <AlertDescription className="text-base text-foreground">
+                        This computer has a new recovery key, because the old one could not be read
+                        here. Write the new key down now. Keep the old key too: older backups still
+                        need it.
+                      </AlertDescription>
+                    </Alert>
+                  )}
                   {recoveryKey ? (
                     <div className="space-y-3">
                       <p className="break-all rounded-lg border bg-background p-3 font-mono text-lg font-bold tracking-wider">
@@ -890,7 +944,11 @@ export function SettingsPage(): React.JSX.Element {
                   </Button>
                 </CardAction>
               </CardHeader>
-              <CardContent>
+              <CardContent className="space-y-4">
+                <Button variant="outline" onClick={handleRestoreFromFile} disabled={backupBusy}>
+                  <FolderOpen />
+                  Restore from file…
+                </Button>
                 {localBackups.length === 0 ? (
                   <Empty className="border p-8">
                     <EmptyHeader>
@@ -907,7 +965,7 @@ export function SettingsPage(): React.JSX.Element {
                   <ItemGroup className="gap-2">
                     {localBackups.map((backup) => (
                       <Item key={backup.path} variant="outline" role="listitem">
-                        <ItemContent className="min-w-0">
+                        <ItemContent className="min-w-0 basis-full">
                           <ItemTitle className="w-full truncate text-base">
                             {backup.path.split(/[\\/]/).pop()}
                           </ItemTitle>
@@ -922,7 +980,15 @@ export function SettingsPage(): React.JSX.Element {
                             )}
                           </ItemDescription>
                         </ItemContent>
-                        <ItemActions className="gap-3">
+                        <ItemActions className="flex-wrap gap-3">
+                          <Button
+                            variant="outline"
+                            onClick={() => handleCopyBackup(backup.path)}
+                            disabled={backupBusy || !backup.valid}
+                          >
+                            <Usb />
+                            Copy to USB / folder…
+                          </Button>
                           <Button
                             variant="outline"
                             onClick={() => openRestoreDialog(backup.path)}
@@ -1124,6 +1190,7 @@ export function SettingsPage(): React.JSX.Element {
               restart immediately afterwards. Your current database is saved as a
               &ldquo;pre-restore&rdquo; backup first.
             </DialogDescription>
+            <p className="text-sm font-medium break-all">{restoreTarget?.split(/[\\/]/).pop()}</p>
           </DialogHeader>
           <Field data-invalid={Boolean(restoreError)}>
             <FieldLabel htmlFor="restore-password">
