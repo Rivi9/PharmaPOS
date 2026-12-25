@@ -268,138 +268,150 @@ export function LoginPage(): React.JSX.Element {
   ) : null
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-8 bg-canvas p-6">
-      {/* Shown once, and only dismissable by the button: the credentials are
+    // The scroll box is the screen itself, and the column is centred inside it, so a
+    // window too short for the content scrolls instead of losing both ends.
+    <div className="h-screen overflow-y-auto bg-canvas">
+      <div className="flex min-h-full flex-col items-center justify-center gap-6 p-4">
+        {/* Shown once, and only dismissable by the button: the credentials are
           generated here and are never displayed again. */}
-      <AlertDialog open={firstRunCreds !== null}>
-        <AlertDialogContent onEscapeKeyDown={(e) => e.preventDefault()}>
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-xl">First-Time Setup</AlertDialogTitle>
-            <AlertDialogDescription className="text-base">
-              An admin account has been created. Write down these credentials — they will not be
-              shown again.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 rounded-xl bg-muted p-4 font-mono text-base">
-            <dt className="text-muted-foreground">Username</dt>
-            <dd className="font-bold">admin</dd>
-            <dt className="text-muted-foreground">PIN</dt>
-            <dd className="font-bold">{firstRunCreds?.pin}</dd>
-            <dt className="text-muted-foreground">Password</dt>
-            <dd className="font-bold break-all">{firstRunCreds?.password}</dd>
-          </dl>
-          <AlertDialogFooter>
-            <AlertDialogAction
-              size="lg"
-              className="w-full sm:w-full"
-              onClick={() => setFirstRunCreds(null)}
-            >
-              I have saved these credentials
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        <AlertDialog open={firstRunCreds !== null}>
+          <AlertDialogContent onEscapeKeyDown={(e) => e.preventDefault()}>
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-xl">First-Time Setup</AlertDialogTitle>
+              <AlertDialogDescription className="text-base">
+                An admin account has been created. Write down these credentials — they will not be
+                shown again.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 rounded-xl bg-muted p-4 font-mono text-base">
+              <dt className="text-muted-foreground">Username</dt>
+              <dd className="font-bold">admin</dd>
+              <dt className="text-muted-foreground">PIN</dt>
+              <dd className="font-bold">{firstRunCreds?.pin}</dd>
+              <dt className="text-muted-foreground">Password</dt>
+              <dd className="font-bold break-all">{firstRunCreds?.password}</dd>
+            </dl>
+            <AlertDialogFooter>
+              <AlertDialogAction
+                size="lg"
+                className="w-full sm:w-full"
+                onClick={() => setFirstRunCreds(null)}
+              >
+                I have saved these credentials
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
 
-      <BrandMark />
+        <BrandMark />
 
-      {!selectedUser ? (
-        <Card className="w-full max-w-2xl gap-6 rounded-2xl text-base">
-          <CardContent className="flex flex-col gap-6">
-            <div className="text-center">
-              <h1 className="text-2xl font-semibold">Welcome back</h1>
-              <p className="mt-1 text-muted-foreground">Select user to login</p>
-            </div>
-
-            {errorAlert}
-
-            {users.length === 0 && !error ? (
-              <p className="py-8 text-center text-muted-foreground">No users found.</p>
-            ) : (
-              <div className="-m-1 grid max-h-[60vh] grid-cols-2 gap-3 overflow-y-auto p-1 sm:grid-cols-3">
-                {users.map((user) => (
-                  <Button
-                    key={user.id}
-                    variant="outline"
-                    className="h-auto flex-col gap-3 rounded-xl px-3 py-5 whitespace-normal hover:border-primary/40 hover:bg-accent"
-                    onClick={() => selectUser(user)}
-                  >
-                    <Avatar className="size-16">
-                      <AvatarFallback className="bg-accent text-xl font-semibold text-accent-foreground">
-                        {initialsOf(user.full_name)}
-                      </AvatarFallback>
-                    </Avatar>
-                    <span className="flex flex-col items-center gap-0.5 text-center">
-                      <span className="text-base leading-tight font-medium">{user.full_name}</span>
-                      <span className="text-sm text-muted-foreground capitalize">{user.role}</span>
-                    </span>
-                  </Button>
-                ))}
+        {!selectedUser ? (
+          <Card className="w-full max-w-2xl gap-6 rounded-2xl text-base">
+            <CardContent className="flex flex-col gap-6">
+              <div className="text-center">
+                <h1 className="text-2xl font-semibold">Welcome back</h1>
+                <p className="mt-1 text-muted-foreground">Select user to login</p>
               </div>
-            )}
-          </CardContent>
-        </Card>
-      ) : (
-        <Card className="w-full max-w-md gap-6 rounded-2xl text-base">
-          <CardContent className="flex flex-col items-center gap-6">
-            <div className="flex flex-col items-center gap-3 text-center">
-              <Avatar className="size-20">
-                <AvatarFallback className="bg-accent text-2xl font-semibold text-accent-foreground">
-                  {initialsOf(selectedUser.full_name)}
-                </AvatarFallback>
-              </Avatar>
-              <div>
-                <p className="text-xl font-semibold">{selectedUser.full_name}</p>
-                <p className="text-sm text-muted-foreground capitalize">{selectedUser.role}</p>
+
+              {errorAlert}
+
+              {users.length === 0 && !error ? (
+                <p className="py-8 text-center text-muted-foreground">No users found.</p>
+              ) : (
+                <div className="-m-1 grid max-h-[60vh] grid-cols-2 gap-3 overflow-y-auto p-1 sm:grid-cols-3">
+                  {users.map((user) => (
+                    <Button
+                      key={user.id}
+                      variant="outline"
+                      className="h-auto flex-col gap-3 rounded-xl px-3 py-5 whitespace-normal hover:border-primary/40 hover:bg-accent"
+                      onClick={() => selectUser(user)}
+                    >
+                      <Avatar className="size-16">
+                        <AvatarFallback className="bg-accent text-xl font-semibold text-accent-foreground">
+                          {initialsOf(user.full_name)}
+                        </AvatarFallback>
+                      </Avatar>
+                      <span className="flex flex-col items-center gap-0.5 text-center">
+                        <span className="text-base leading-tight font-medium">
+                          {user.full_name}
+                        </span>
+                        <span className="text-sm text-muted-foreground capitalize">
+                          {user.role}
+                        </span>
+                      </span>
+                    </Button>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        ) : (
+          // Who is signing in on the left, the pad on the right: stacked, they are
+          // taller than the till's screen and Back fell off the bottom.
+          <Card className="w-full max-w-md rounded-2xl text-base md:max-w-2xl">
+            <CardContent className="grid gap-6 md:grid-cols-[minmax(0,1fr)_20rem] md:grid-rows-[1fr_auto]">
+              <div className="flex flex-col items-center justify-center gap-3 text-center md:col-start-1 md:row-start-1">
+                <Avatar className="size-20">
+                  <AvatarFallback className="bg-accent text-2xl font-semibold text-accent-foreground">
+                    {initialsOf(selectedUser.full_name)}
+                  </AvatarFallback>
+                </Avatar>
+                <div>
+                  <p className="text-xl font-semibold">{selectedUser.full_name}</p>
+                  <p className="text-sm text-muted-foreground capitalize">{selectedUser.role}</p>
+                </div>
+
+                {lockAlert ?? errorAlert}
               </div>
-            </div>
 
-            {lockAlert ?? errorAlert}
+              <div className="flex w-full flex-col items-center justify-center md:col-start-2 md:row-span-2 md:row-start-1">
+                {usePassword ? (
+                  <div className="flex w-full flex-col gap-4">
+                    <Field>
+                      <FieldLabel htmlFor="login-password" className="sr-only">
+                        Password
+                      </FieldLabel>
+                      <Input
+                        id="login-password"
+                        type="password"
+                        placeholder="Enter password"
+                        autoComplete="current-password"
+                        autoFocus
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && handlePasswordSubmit()}
+                        className="h-14 text-lg"
+                      />
+                    </Field>
+                    <Button
+                      className="w-full"
+                      size="xl"
+                      onClick={handlePasswordSubmit}
+                      disabled={!password || submitting || locked}
+                    >
+                      {submitting ? <Spinner className="size-6" aria-hidden="true" /> : <LogIn />}
+                      Login
+                    </Button>
+                  </div>
+                ) : (
+                  <PinPad onSubmit={handlePinSubmit} disabled={locked} />
+                )}
+              </div>
 
-            {usePassword ? (
-              <div className="flex w-full flex-col gap-4">
-                <Field>
-                  <FieldLabel htmlFor="login-password" className="sr-only">
-                    Password
-                  </FieldLabel>
-                  <Input
-                    id="login-password"
-                    type="password"
-                    placeholder="Enter password"
-                    autoComplete="current-password"
-                    autoFocus
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && handlePasswordSubmit()}
-                    className="h-14 text-lg"
-                  />
-                </Field>
-                <Button
-                  className="w-full"
-                  size="xl"
-                  onClick={handlePasswordSubmit}
-                  disabled={!password || submitting || locked}
-                >
-                  {submitting ? <Spinner className="size-6" aria-hidden="true" /> : <LogIn />}
-                  Login
+              <div className="flex w-full flex-wrap justify-between gap-3 md:col-start-1 md:row-start-2">
+                <Button variant="ghost" size="lg" onClick={handleBack}>
+                  <ArrowLeft />
+                  Back
+                </Button>
+                <Button variant="outline" size="lg" onClick={() => setUsePassword(!usePassword)}>
+                  {usePassword ? <Hash /> : <KeyRound />}
+                  {usePassword ? 'Use PIN' : 'Use Password'}
                 </Button>
               </div>
-            ) : (
-              <PinPad onSubmit={handlePinSubmit} disabled={locked} />
-            )}
-
-            <div className="flex w-full justify-between gap-3">
-              <Button variant="ghost" size="lg" onClick={handleBack}>
-                <ArrowLeft />
-                Back
-              </Button>
-              <Button variant="outline" size="lg" onClick={() => setUsePassword(!usePassword)}>
-                {usePassword ? <Hash /> : <KeyRound />}
-                {usePassword ? 'Use PIN' : 'Use Password'}
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+            </CardContent>
+          </Card>
+        )}
+      </div>
     </div>
   )
 }
