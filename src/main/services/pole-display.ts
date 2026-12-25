@@ -1,4 +1,5 @@
 import { SerialPort } from 'serialport'
+import { getDatabase } from './database'
 import { logInfo, logError } from './logging/logger'
 
 // ── OCPD-LED8 protocol (from official manual) ─────────────────────────────────
@@ -81,17 +82,48 @@ export async function listPorts(): Promise<{ path: string; manufacturer?: string
   return ports.map((p) => ({ path: p.path, manufacturer: p.manufacturer }))
 }
 
-export async function openDisplay(portPath: string, baudRate = DEFAULT_BAUD): Promise<void> {
-  // L5: the guard was `activePort?.isOpen`, so a port that had closed itself — the
-  // USB-serial adapter pulled out, the driver reloaded — left a stale non-null
-  // handle that every later write silently went nowhere through. Reset on any
-  // non-open port, not just an open one.
-  if (activePort) await closeDisplay()
+/**
+ * Connect, for the start-up auto-connect and the Settings screen. Rejects if the
+ * port will not open; the configured port is then retried in the background.
+ */
+export function openDisplay(portPath: string, baudRate = DEFAULT_BAUD): Promise<void> {
+  return inTurn(async () => {
+    // L5: the guard was `activePort?.isOpen`, so a port that had closed itself — the
+    // USB-serial adapter pulled out, the driver reloaded — left a stale non-null
+    // handle that every later write silently went nowhere through. Reset on any
+    // non-open port, not just an open one.
+    await disconnect()
 
-  return new Promise((resolve, reject) => {
+    try {
+      await openPort(portPath, baudRate)
+    } catch (err) {
+      logError('Pole display connection failed', {
+        port: portPath,
+        error: (err as Error).message
+      })
+      scheduleReconnect()
+      throw err
+    }
+  })
+}
+
+let lastOperation: Promise<unknown> = Promise.resolve()
+
+/**
+ * Open, close and background retry run one after another. Overlapping, a retry
+ * could hold the port that Settings was opening ("Access denied"), or finish
+ * connecting just after Disconnect.
+ */
+function inTurn(operation: () => Promise<void>): Promise<void> {
+  const run = lastOperation.then(operation)
+  lastOperation = run.catch(() => undefined)
+  return run
+}
+
+function openPort(portPath: string, baudRate: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     const port = new SerialPort({ path: portPath, baudRate }, (err) => {
       if (err) {
-        logError('Pole display connection failed', { port: portPath, error: err.message })
         // The SerialPort object survives a failed open and holds an OS handle, so
         // dropping the reference without destroying it leaked one per retry — and
         // the Settings screen retries on every attempt.
@@ -106,48 +138,129 @@ export async function openDisplay(portPath: string, baudRate = DEFAULT_BAUD): Pr
       activePort = port
       _currentPort = portPath
       _currentBaudRate = baudRate
-      logInfo('Pole display connected', { port: portPath, baudRate })
+      connectedAt = Date.now()
+      if (!flapping) logInfo('Pole display connected', { port: portPath, baudRate })
       showWelcome()
+      // The display never sends anything. Reading is how a pulled cable is
+      // noticed at once, rather than by the next write, which is the next scan.
+      port.resume()
       resolve()
     })
 
-    // A port that drops later must not be left as a live-looking handle.
-    port.on('close', () => {
-      if (activePort === port) {
-        activePort = null
-        _currentPort = ''
-        clearTimers()
-        holdCartUpdatesUntil = 0
-        logInfo('Pole display closed')
-      }
-    })
-    port.on('error', (err: Error) => {
-      logError('Pole display port error', err)
-      if (activePort === port) {
-        activePort = null
-        _currentPort = ''
-      }
-    })
+    // A port that drops later must not be left as a live-looking handle. A pulled
+    // cable raises 'error', 'close' or both, in either order.
+    port.on('close', () => connectionLost(port))
+    port.on('error', (err: Error) => connectionLost(port, err))
   })
 }
 
-export async function closeDisplay(): Promise<void> {
-  if (!activePort?.isOpen) {
+// ── Reconnecting ──────────────────────────────────────────────────────────────
+
+/** Wait before each retry; the last one repeats until the display is back. */
+const RECONNECT_DELAYS_MS = [2_000, 5_000, 10_000, 30_000]
+
+/**
+ * A connection has to last this long to count. With a loose plug the port opens
+ * and drops again and again; that has to back off, and stay out of the log, the
+ * same as a port that will not open.
+ */
+const STABLE_MS = 30_000
+
+let reconnectTimer: NodeJS.Timeout | null = null
+let failedReconnects = 0
+let connectedAt = 0
+let flapping = false
+
+/** The display went away by itself: forget the port and start trying to get it back. */
+function connectionLost(port: SerialPort, err?: Error): void {
+  if (activePort !== port) return
+  activePort = null
+  _currentPort = ''
+  clearTimers()
+  holdCartUpdatesUntil = 0
+  // An 'error' can leave the port open, and our own handle would then block the
+  // reconnect with "Access denied".
+  if (port.isOpen) port.close(() => {})
+
+  const brief = Date.now() - connectedAt < STABLE_MS
+  if (!brief || !flapping) {
+    logInfo('Pole display lost, reconnecting in the background', { error: err?.message })
+  }
+  flapping = brief
+  failedReconnects = brief ? failedReconnects + 1 : 0
+  scheduleReconnect()
+}
+
+/**
+ * Try again later. Silent: a display that is off for the day would otherwise fill
+ * the log. Losing it and getting it back are logged once each.
+ */
+function scheduleReconnect(): void {
+  cancelReconnect()
+  const delay = RECONNECT_DELAYS_MS[Math.min(failedReconnects, RECONNECT_DELAYS_MS.length - 1)]
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    void inTurn(async () => {
+      const saved = savedDisplay()
+      if (!saved || activePort) return
+      try {
+        await openPort(saved.port, saved.baudRate)
+      } catch {
+        failedReconnects++
+        scheduleReconnect()
+      }
+    })
+  }, delay)
+}
+
+function cancelReconnect(): void {
+  if (reconnectTimer) clearTimeout(reconnectTimer)
+  reconnectTimer = null
+}
+
+/** The port saved in Settings, or null when this shop has no display. */
+function savedDisplay(): { port: string; baudRate: number } | null {
+  try {
+    const read = getDatabase().prepare('SELECT value FROM settings WHERE key = ?')
+    const value = (key: string): string | undefined =>
+      (read.get(key) as { value: string | null } | undefined)?.value ?? undefined
+    const port = value('display_port')
+    if (!port) return null
+    return { port, baudRate: parseInt(value('display_baud_rate') ?? '', 10) || DEFAULT_BAUD }
+  } catch {
+    // The database is closed: the app is on its way out.
+    return null
+  }
+}
+
+/** Disconnect on purpose, from Settings or at exit. Stays disconnected. */
+export function closeDisplay(): Promise<void> {
+  return inTurn(disconnect)
+}
+
+async function disconnect(): Promise<void> {
+  cancelReconnect()
+  failedReconnects = 0
+  flapping = false
+
+  const port = activePort
+  activePort = null
+  _currentPort = ''
+  clearTimers()
+  holdCartUpdatesUntil = 0
+  if (!port) return
+
+  if (!port.isOpen) {
     // Destroy rather than just forget: a non-open port can still hold a handle.
     try {
-      activePort?.destroy()
+      port.destroy()
     } catch {
       /* already gone */
     }
-    activePort = null
     return
   }
-  clearTimers()
-  holdCartUpdatesUntil = 0
   return new Promise((resolve) => {
-    activePort!.close(() => {
-      activePort = null
-      _currentPort = ''
+    port.close(() => {
       logInfo('Pole display disconnected')
       resolve()
     })
@@ -224,6 +337,7 @@ export function showWelcome(): void {
  * The item name is deliberately ignored: this is an eight-digit numeric panel,
  * so the running total is the only thing it can truthfully show.
  */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- the callers pass a currency; the panel has no room for one
 export function showCartUpdate(_lastItemName: string, total: number, _currency: string): void {
   // An empty cart during the post-sale window is the `clearCart()` that follows
   // every sale, not the customer's business — see `holdCartUpdatesUntil`.
@@ -244,6 +358,7 @@ export function showCartUpdate(_lastItemName: string, total: number, _currency: 
  * The change used to stay on the panel until something else overwrote it, so the
  * next customer began their transaction looking at the previous one's change.
  */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- the callers pass a currency; the panel has no room for one
 export function showSaleComplete(total: number, change: number, _currency: string): void {
   clearTimers()
   holdCartUpdatesUntil = Date.now() + TOTAL_DWELL_MS + CHANGE_DWELL_MS

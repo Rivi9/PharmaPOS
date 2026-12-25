@@ -1,3 +1,5 @@
+import fs from 'fs'
+import { localDateString } from '../../shared/dates'
 import { getDatabase, generateId } from './database'
 import { logError } from './logging/logger'
 
@@ -135,15 +137,21 @@ export interface AuditQueryOptions {
   userId?: string
   action?: AuditAction
   entityType?: AuditEntityType
+  /** Words that must all appear somewhere in the entry, in any order. */
+  search?: string
   limit?: number
   offset?: number
 }
 
-export function queryAuditLog(options: AuditQueryOptions = {}): {
-  entries: AuditLogEntry[]
-  total: number
-} {
-  const db = getDatabase()
+/**
+ * An entry as one line of text to search, the way the screen shows it: a missing
+ * user reads "system", and the details lose their JSON quotes so that typing
+ * `reason: damaged` finds `"reason":"Damaged"`.
+ */
+const SEARCH_TEXT = `(COALESCE(user_name, 'system') || ' ' || action || ' ' || entity_type || ' ' ||
+  COALESCE(entity_id, '') || ' ' || REPLACE(COALESCE(details, ''), '"', ''))`
+
+function auditFilter(options: AuditQueryOptions): { conditions: string[]; params: unknown[] } {
   const conditions: string[] = []
   const params: unknown[] = []
 
@@ -167,8 +175,24 @@ export function queryAuditLog(options: AuditQueryOptions = {}): {
     conditions.push('entity_type = ?')
     params.push(options.entityType)
   }
+  for (const word of (options.search ?? '').replaceAll('"', '').split(/\s+/).filter(Boolean)) {
+    conditions.push(`${SEARCH_TEXT} LIKE ? ESCAPE '\\'`)
+    params.push(`%${word.replace(/[\\%_]/g, '\\$&')}%`)
+  }
 
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+  return { conditions, params }
+}
+
+const whereClause = (conditions: string[]): string =>
+  conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+
+export function queryAuditLog(options: AuditQueryOptions = {}): {
+  entries: AuditLogEntry[]
+  total: number
+} {
+  const db = getDatabase()
+  const { conditions, params } = auditFilter(options)
+  const where = whereClause(conditions)
   const limit = options.limit ?? 100
   const offset = options.offset ?? 0
 
@@ -178,28 +202,91 @@ export function queryAuditLog(options: AuditQueryOptions = {}): {
     }
   ).count
 
+  // `id` breaks ties: entries written in the same millisecond had no fixed order,
+  // so one could show on two pages and its neighbour on neither.
   const entries = db
-    .prepare(`SELECT * FROM audit_log ${where} ORDER BY timestamp DESC LIMIT ? OFFSET ?`)
+    .prepare(`SELECT * FROM audit_log ${where} ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?`)
     .all(...params, limit, offset) as AuditLogEntry[]
 
   return { entries, total }
 }
 
-export function exportAuditLogCsv(options: AuditQueryOptions = {}): string {
-  const { entries } = queryAuditLog({ ...options, limit: 10000 })
+// ── CSV export ────────────────────────────────────────────────────────────────
 
-  const headers = ['Timestamp', 'User', 'Action', 'Entity Type', 'Entity ID', 'Details']
-  const rows = entries.map((e) => [
-    e.timestamp,
-    e.user_name ?? '',
-    e.action,
-    e.entity_type,
-    e.entity_id ?? '',
-    e.details ?? ''
-  ])
+const EXPORT_BATCH = 1000
 
-  const escape = (val: string) => `"${val.replace(/"/g, '""')}"`
-  const lines = [headers.map(escape).join(','), ...rows.map((row) => row.map(escape).join(','))]
+export function auditCsvFileName(): string {
+  return `audit-log-${localDateString()}.csv`
+}
 
-  return lines.join('\n')
+/** `YYYY-MM-DD HH:MM:SS` on the shop's clock, which a spreadsheet reads as a date. */
+function localTimestamp(stored: string): string {
+  // Entries from before logAudit wrote ISO have SQLite's zone-less UTC.
+  const at = new Date(stored.includes('T') ? stored : `${stored.replace(' ', 'T')}Z`)
+  if (Number.isNaN(at.getTime())) return stored
+  const time = [at.getHours(), at.getMinutes(), at.getSeconds()]
+  return `${localDateString(at)} ${time.map((n) => String(n).padStart(2, '0')).join(':')}`
+}
+
+const csvLine = (cells: string[]): string =>
+  cells.map((cell) => `"${cell.replace(/"/g, '""')}"`).join(',') + '\n'
+
+/**
+ * Write every matching entry to `filePath`, newest first; returns how many.
+ *
+ * It used to stop at 10,000 without saying so. Read and written a batch at a
+ * time, so a log of any size neither fills the memory nor freezes the till. Each
+ * batch starts where the last one ended rather than at an offset, so entries
+ * logged meanwhile (the till is still selling) cannot shift the rest along and
+ * repeat or skip one.
+ */
+export async function exportAuditLogCsv(
+  filePath: string,
+  options: AuditQueryOptions = {}
+): Promise<number> {
+  const db = getDatabase()
+  const { conditions, params } = auditFilter(options)
+  const first = db.prepare(
+    `SELECT * FROM audit_log ${whereClause(conditions)}
+     ORDER BY timestamp DESC, id DESC LIMIT ${EXPORT_BATCH}`
+  )
+  const next = db.prepare(
+    `SELECT * FROM audit_log ${whereClause([...conditions, '(timestamp, id) < (?, ?)'])}
+     ORDER BY timestamp DESC, id DESC LIMIT ${EXPORT_BATCH}`
+  )
+
+  const file = await fs.promises.open(filePath, 'w')
+  let written = 0
+  try {
+    await file.appendFile(
+      csvLine(['Timestamp', 'User', 'Action', 'Entity Type', 'Entity ID', 'Details'])
+    )
+    let batch = first.all(...params) as AuditLogEntry[]
+    while (batch.length > 0) {
+      await file.appendFile(
+        batch
+          .map((e) =>
+            csvLine([
+              localTimestamp(e.timestamp),
+              e.user_name ?? '',
+              e.action,
+              e.entity_type,
+              e.entity_id ?? '',
+              e.details ?? ''
+            ])
+          )
+          .join('')
+      )
+      written += batch.length
+      const last = batch[batch.length - 1]
+      batch = next.all(...params, last.timestamp, last.id) as AuditLogEntry[]
+    }
+  } catch (error) {
+    // Half an audit log looks exactly like a whole one.
+    await file.close()
+    await fs.promises.rm(filePath, { force: true })
+    throw error
+  }
+  await file.close()
+  return written
 }

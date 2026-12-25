@@ -167,6 +167,8 @@ export const IPC_CHANNELS = {
   SHIFT_COMPUTE_EXPECTED_CASH: 'shift:compute-expected-cash',
   SHIFT_CASH_MOVEMENT: 'shift:cash-movement',
   SHIFT_CASH_MOVEMENTS: 'shift:cash-movements',
+  SHIFT_LIST_OPEN: 'shift:list-open',
+  SHIFT_CLOSE_FOR_USER: 'shift:close-for-user',
 
   // App lifecycle
   APP_CLOSE_REQUESTED: 'app:close-requested',
