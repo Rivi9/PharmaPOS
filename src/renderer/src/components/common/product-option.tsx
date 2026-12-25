@@ -57,12 +57,12 @@ export function ProductOption({
         <Badge
           variant="outline"
           className={
-            days <= 0
+            days < 0
               ? 'border-destructive/30 bg-destructive/10 text-destructive'
               : 'border-warning/30 bg-warning-muted text-warning'
           }
         >
-          {days <= 0 ? 'Expired' : `Exp ${days}d`}
+          {days < 0 ? 'Expired' : days === 0 ? 'Expires today' : `Exp ${days}d`}
         </Badge>
       )}
       <div className="flex shrink-0 flex-col items-end gap-1">

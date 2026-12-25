@@ -1,13 +1,16 @@
 import fs from 'fs'
 import path from 'path'
-import Database from 'better-sqlite3'
-import archiver from 'archiver'
-import extract from 'extract-zip'
 import { app } from 'electron'
+import { readArchiveEntry, writeArchive } from './archive'
 import { encryptData, decryptData } from './encryption'
+import { flushToDisk, replaceFile } from './files'
+import { BACKUP_FILE_RE, createWorkDir, getBackupDir, removeWorkDir } from './paths'
 import { getBackupRecoveryKey } from './recovery-key'
-import { getDatabase, getDatabasePath, closeDatabase } from '../database'
+import { verifySqliteFile, type DatabaseFileInfo } from './sqlite-file'
+import { getDatabase } from '../database'
 import { logError, logInfo } from '../logging/logger'
+
+export { getBackupDir }
 
 export interface BackupMetadata {
   version: string
@@ -20,12 +23,7 @@ export interface BackupMetadata {
 const ARCHIVE_DB_NAME = 'database.db'
 /** Older archives used the same name, so both read paths are identical. */
 const LEGACY_ARCHIVE_DB_NAMES = [ARCHIVE_DB_NAME, 'pharmapos.db']
-
-const BACKUP_FILE_RE = /^pharmapos-backup-.+\.(zip|encrypted)$/
-
-export function getBackupDir(): string {
-  return path.join(app.getPath('userData'), 'backups')
-}
+const ARCHIVE_METADATA_NAME = 'metadata.json'
 
 /**
  * Reject any path that did not come from our own backup directory. Renderer-supplied
@@ -44,33 +42,6 @@ export function assertInsideBackupDir(candidate: string): string {
   return resolved
 }
 
-/** Open a database file read-only and confirm SQLite considers it sound. */
-function verifySqliteFile(filePath: string): void {
-  const header = Buffer.alloc(16)
-  const fd = fs.openSync(filePath, 'r')
-  try {
-    fs.readSync(fd, header, 0, 16, 0)
-  } finally {
-    fs.closeSync(fd)
-  }
-  if (header.toString('utf8', 0, 15) !== 'SQLite format 3') {
-    throw new Error('Backup does not contain a valid SQLite database')
-  }
-
-  const probe = new Database(filePath, { readonly: true, fileMustExist: true })
-  try {
-    const result = probe.pragma('integrity_check', { simple: true })
-    if (result !== 'ok') {
-      throw new Error(`Backup failed integrity check: ${String(result)}`)
-    }
-    // Sanity-check that this is actually our schema, not some other SQLite file.
-    probe.prepare('SELECT 1 FROM users LIMIT 1').get()
-    probe.prepare('SELECT 1 FROM sales LIMIT 1').get()
-  } finally {
-    probe.close()
-  }
-}
-
 /**
  * Take a transactionally consistent copy of the live database.
  *
@@ -79,38 +50,36 @@ function verifySqliteFile(filePath: string): void {
  * complete, checkpointed snapshot while the database stays open.
  */
 function snapshotDatabase(targetPath: string): void {
-  if (fs.existsSync(targetPath)) fs.rmSync(targetPath)
-  const db = getDatabase()
-  db.prepare('VACUUM INTO ?').run(targetPath)
+  getDatabase().prepare('VACUUM INTO ?').run(targetPath)
 }
 
 /**
- * Create a backup of the database. Always verifies the snapshot before archiving,
- * so a corrupt or partial archive is never presented as restorable.
+ * Create a backup of the database.
+ *
+ * The finished file is opened again exactly the way a restore opens it, and only
+ * gets its real name once that has worked. Until this check existed, every
+ * backup ever made reported success and none of them could be restored.
  */
-export async function createBackup(password?: string): Promise<string> {
+export async function createBackup(password?: string, label = ''): Promise<string> {
   const backupDir = getBackupDir()
   const timestamp = new Date().toISOString()
-  const backupName = `pharmapos-backup-${timestamp.replace(/[:.]/g, '-')}`
-
-  if (!fs.existsSync(backupDir)) {
-    fs.mkdirSync(backupDir, { recursive: true })
-  }
-
-  // Encryption is not optional. The archive contains the full customers table
-  // (name, phone, address, date of birth), every line item linking a named
-  // customer to the medicines dispensed to them, and the users table with
-  // password and PIN hashes. An unencrypted copy of that used to sit in
-  // %APPDATA% and get uploaded to Google Drive as-is.
-  const key = password || getBackupRecoveryKey()
-
-  const snapshotPath = path.join(backupDir, `${backupName}.snapshot`)
-  const tempZipPath = path.join(backupDir, `${backupName}.zip`)
+  const backupName = `pharmapos-backup-${label}${timestamp.replace(/[:.]/g, '-')}`
   const finalPath = path.join(backupDir, `${backupName}.encrypted`)
+  const partialPath = `${finalPath}.partial`
+
+  fs.mkdirSync(backupDir, { recursive: true })
+  const workDir = createWorkDir()
 
   try {
+    // Encryption is not optional. The archive contains the full customers table
+    // (name, phone, address, date of birth), every line item linking a named
+    // customer to the medicines dispensed to them, and the users table with
+    // password and PIN hashes. An unencrypted copy of that used to sit in
+    // %APPDATA% and get uploaded to Google Drive as-is.
+    const key = password || getBackupRecoveryKey()
+
+    const snapshotPath = path.join(workDir, 'snapshot.db')
     snapshotDatabase(snapshotPath)
-    verifySqliteFile(snapshotPath)
 
     const metadata: BackupMetadata = {
       version: '1.0',
@@ -118,169 +87,101 @@ export async function createBackup(password?: string): Promise<string> {
       database_size: fs.statSync(snapshotPath).size,
       app_version: app.getVersion()
     }
+    const metadataPath = path.join(workDir, 'snapshot.json')
+    fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2))
 
-    await new Promise<void>((resolve, reject) => {
-      const output = fs.createWriteStream(tempZipPath)
-      const archive = archiver('zip', { zlib: { level: 9 } })
+    const zipPath = path.join(workDir, 'snapshot.zip')
+    await writeArchive(zipPath, [
+      { path: snapshotPath, name: ARCHIVE_DB_NAME },
+      { path: metadataPath, name: ARCHIVE_METADATA_NAME }
+    ])
+    fs.writeFileSync(partialPath, encryptData(fs.readFileSync(zipPath), key))
+    flushToDisk(partialPath)
 
-      output.on('close', () => resolve())
-      // Without this, ENOSPC escalates to an uncaught exception and the promise
-      // never settles, leaving the UI stuck on "Creating…".
-      output.on('error', reject)
-      archive.on('error', reject)
-
-      archive.pipe(output)
-      archive.file(snapshotPath, { name: ARCHIVE_DB_NAME })
-      archive.append(JSON.stringify(metadata, null, 2), { name: 'metadata.json' })
-      archive.finalize()
-    })
-
-    fs.writeFileSync(finalPath, encryptData(fs.readFileSync(tempZipPath), key))
+    openBackup(partialPath, [key], workDir)
+    replaceFile(partialPath, finalPath)
 
     logInfo('Backup created', { path: finalPath, bytes: metadata.database_size })
     return finalPath
   } catch (error) {
-    // Never leave a half-written archive behind — listBackups would offer it for
-    // restore — and never leave the plaintext intermediate on disk.
-    for (const p of [tempZipPath, finalPath]) {
-      try {
-        if (fs.existsSync(p)) fs.rmSync(p)
-      } catch {
-        /* best effort */
-      }
-    }
+    fs.rmSync(partialPath, { force: true })
     logError('Backup failed', error as Error)
     throw error
   } finally {
-    try {
-      if (fs.existsSync(snapshotPath)) fs.rmSync(snapshotPath)
-      // The plaintext zip is only ever an intermediate — it must not survive.
-      if (fs.existsSync(tempZipPath)) fs.rmSync(tempZipPath)
-    } catch {
-      /* best effort */
-    }
+    // Holds the unencrypted snapshot — it must not survive.
+    removeWorkDir(workDir)
   }
 }
 
+/** None of the keys offered opens the backup. */
+export class BackupLockedError extends Error {}
+
+export interface OpenedBackup extends DatabaseFileInfo {
+  /** The verified, unencrypted database, inside the caller's work folder. */
+  databasePath: string
+  /** The key that opened it, or null for a backup that was never encrypted. */
+  key: string | null
+  timestamp: string
+}
+
 /**
- * Restore the database from a backup.
+ * Decrypt a backup into `workDir` and prove that its database is sound.
  *
- * The caller MUST relaunch the app immediately afterwards: the live connection is
- * closed here, and continuing to run against a swapped file is what previously
- * checkpointed a stale WAL over the restored data.
+ * The only thing needed from the archive is the database. `metadata.json` is
+ * read when it can be, for the date, but no backup is refused for lacking it.
  */
-export async function restoreBackup(
-  backupPath: string,
-  password?: string
-): Promise<BackupMetadata> {
-  const safePath = assertInsideBackupDir(backupPath)
-  const dbPath = getDatabasePath()
-  const tempDir = path.join(app.getPath('userData'), 'temp-restore')
-  const tempZipPath = path.join(tempDir, 'restore.zip')
+export function openBackup(filePath: string, keys: string[], workDir: string): OpenedBackup {
+  const contents = fs.readFileSync(filePath)
+  if (contents.length === 0) throw new Error('The backup file is empty')
 
-  // Encryption is decided by the file, not by whether a password happened to be typed.
-  const isEncrypted = safePath.endsWith('.encrypted')
+  // Decided by the contents, not the name, which may have been changed on a USB stick.
+  const isPlainZip = contents.subarray(0, 4).equals(Buffer.from('PK\x03\x04', 'latin1'))
+  const { zip, key } = isPlainZip ? { zip: contents, key: null } : unlock(contents, keys)
 
-  fs.rmSync(tempDir, { recursive: true, force: true })
-  fs.mkdirSync(tempDir, { recursive: true })
+  const database = readArchiveEntry(zip, LEGACY_ARCHIVE_DB_NAMES)
+  if (!database) throw new Error('Backup does not contain a database file')
+  if (!database.intact) throw new Error('The backup file is incomplete or damaged')
 
-  try {
-    if (isEncrypted) {
-      // Try this machine's stored key first, so a routine restore needs no typing.
-      // Fall back to an operator-supplied recovery key, which is what makes
-      // restoring onto replacement hardware possible at all.
-      const candidates: string[] = []
-      try {
-        candidates.push(getBackupRecoveryKey())
-      } catch {
-        /* OS keychain unavailable — the typed key is the only option */
-      }
-      if (password) candidates.push(password.trim().toUpperCase())
+  const databasePath = path.join(workDir, ARCHIVE_DB_NAME)
+  fs.writeFileSync(databasePath, database.data)
 
-      let decrypted: Buffer | null = null
-      for (const candidate of candidates) {
-        try {
-          decrypted = decryptData(fs.readFileSync(safePath), candidate)
-          break
-        } catch {
-          /* try the next candidate */
-        }
-      }
-      if (!decrypted) {
-        throw new Error(
-          candidates.length > 1
-            ? 'That recovery key does not match this backup'
-            : 'This backup was made on another machine — enter its recovery key'
-        )
-      }
-      fs.writeFileSync(tempZipPath, decrypted)
-    } else {
-      fs.copyFileSync(safePath, tempZipPath)
-    }
-
-    await extract(tempZipPath, { dir: tempDir })
-
-    const metadataPath = path.join(tempDir, 'metadata.json')
-    if (!fs.existsSync(metadataPath)) {
-      throw new Error('Backup is missing metadata.json — it may not be a PharmaPOS backup')
-    }
-    const metadata: BackupMetadata = JSON.parse(fs.readFileSync(metadataPath, 'utf-8'))
-
-    const restoredDbPath = LEGACY_ARCHIVE_DB_NAMES.map((n) => path.join(tempDir, n)).find((p) =>
-      fs.existsSync(p)
-    )
-    if (!restoredDbPath) {
-      throw new Error('Backup does not contain a database file')
-    }
-
-    // Validate BEFORE touching live data.
-    verifySqliteFile(restoredDbPath)
-
-    // Consistent snapshot of the current database so the restore can be undone.
-    const preRestorePath = path.join(
-      getBackupDir(),
-      `pharmapos-backup-pre-restore-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`
-    )
-    try {
-      const preSnapshot = `${preRestorePath}.snapshot`
-      snapshotDatabase(preSnapshot)
-      await new Promise<void>((resolve, reject) => {
-        const output = fs.createWriteStream(preRestorePath)
-        const archive = archiver('zip', { zlib: { level: 9 } })
-        output.on('close', () => resolve())
-        output.on('error', reject)
-        archive.on('error', reject)
-        archive.pipe(output)
-        archive.file(preSnapshot, { name: ARCHIVE_DB_NAME })
-        archive.append(
-          JSON.stringify(
-            { version: '1.0', timestamp: new Date().toISOString(), app_version: app.getVersion() },
-            null,
-            2
-          ),
-          { name: 'metadata.json' }
-        )
-        archive.finalize()
-      })
-      fs.rmSync(preSnapshot, { force: true })
-    } catch (err) {
-      logError('Could not snapshot the current database before restore', err as Error)
-      throw new Error('Could not safeguard the current database — restore aborted')
-    }
-
-    // Close the live connection and clear the WAL sidecars, or the open handle will
-    // checkpoint pre-restore frames on top of the file we just put in place.
-    closeDatabase()
-    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
-      if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true })
-    }
-    fs.copyFileSync(restoredDbPath, dbPath)
-
-    logInfo('Backup restored — relaunch required', { from: safePath })
-    return metadata
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true })
+  return {
+    ...verifySqliteFile(databasePath),
+    databasePath,
+    key,
+    timestamp: readTimestamp(zip) ?? fs.statSync(filePath).mtime.toISOString()
   }
+}
+
+function unlock(contents: Buffer, keys: string[]): { zip: Buffer; key: string } {
+  for (const key of keys) {
+    try {
+      return { zip: decryptData(contents, key), key }
+    } catch (error) {
+      if ((error as Error).message.startsWith('Unsupported backup format')) throw error
+      /* try the next key */
+    }
+  }
+  throw new BackupLockedError('No recovery key on this computer opens this backup')
+}
+
+function readTimestamp(zip: Buffer): string | null {
+  try {
+    // Backups made before the archive fix have a wrong checksum here, but the
+    // text itself is fine.
+    const entry = readArchiveEntry(zip, [ARCHIVE_METADATA_NAME])
+    const { timestamp } = JSON.parse(entry?.data.toString('utf-8') ?? '{}') as BackupMetadata
+    return Number.isNaN(Date.parse(timestamp)) ? null : timestamp
+  } catch {
+    return null
+  }
+}
+
+export interface BackupFile {
+  path: string
+  timestamp: string
+  size: number
+  valid: boolean
 }
 
 /**
@@ -288,12 +189,7 @@ export async function restoreBackup(
  * reverse-engineering it from the filename produced "Invalid Date", because the
  * separators in the ISO date are the same hyphens the encoding replaced.
  */
-export function listBackups(): Array<{
-  path: string
-  timestamp: string
-  size: number
-  valid: boolean
-}> {
+export function listBackups(): BackupFile[] {
   const backupDir = getBackupDir()
   if (!fs.existsSync(backupDir)) return []
 

@@ -10,6 +10,8 @@
  * to '?', so box-drawing characters must never reach it.
  */
 
+import { parseStoredDate } from './dates'
+
 export interface ReceiptSale {
   receipt_number: string
   created_at: string
@@ -67,10 +69,12 @@ export interface ReceiptLine {
  * `toLocaleString()` was used in main and `toLocaleString('en-LK')` in the
  * renderer, so the same sale printed as "7/18/2026, 10:03:06 AM" but previewed
  * as "18/07/2026". Formatting explicitly removes the locale from the equation.
+ *
+ * Paper keeps this short numeric form; screens use shared/dates.ts.
  */
-export function formatReceiptDateTime(iso: string): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
+export function formatReceiptDateTime(stored: string): string {
+  const d = parseStoredDate(stored)
+  if (!d) return stored
   const p2 = (n: number): string => String(n).padStart(2, '0')
   return `${p2(d.getDate())}/${p2(d.getMonth() + 1)}/${d.getFullYear()} ${p2(d.getHours())}:${p2(d.getMinutes())}`
 }
@@ -114,19 +118,31 @@ function wrap(text: string, width: number): string[] {
  * of the separator lines. It also clipped the amount's trailing digits when it
  * did not fit, which silently misprinted the total on large sales.
  */
-function amountRow(label: string, amount: string, width: number): string {
+export function amountRow(label: string, amount: string, width: number): string {
   if (amount.length >= width) return amount.slice(-width)
   const labelSpace = width - amount.length - 1
   const shownLabel = label.length > labelSpace ? label.slice(0, labelSpace) : label
   return shownLabel + amount.padStart(width - shownLabel.length)
 }
 
-/** Item table geometry, always summing to exactly `width`. */
-function itemColumns(width: number): { qty: number; price: number; total: number; name: number } {
-  const qty = 4
-  const price = Math.max(8, Math.floor(width * 0.262))
-  const total = Math.max(8, Math.floor(width * 0.262))
-  return { qty, price, total, name: width - qty - price - total }
+/**
+ * Item table geometry, always summing to exactly `width`.
+ *
+ * The figure columns grow with the figures, always leaving a space in front; the
+ * name gives up the room, and one that no longer fits goes on its own line. They
+ * were a fixed share of the width, 8 characters on 58mm paper, so an item at
+ * Rs. 10,000 or more printed as "12500.0012500.00".
+ */
+function itemColumns(
+  width: number,
+  items: ReceiptItem[]
+): { qty: number; price: number; total: number; name: number } {
+  const longest = (texts: string[]): number => Math.max(0, ...texts.map((t) => t.length))
+  const base = Math.max(8, Math.floor(width * 0.262))
+  const qty = Math.max(4, longest(items.map((i) => String(i.quantity))))
+  const price = Math.max(base, longest(items.map((i) => i.unit_price.toFixed(2))) + 1)
+  const total = Math.max(base, longest(items.map((i) => i.line_total.toFixed(2))) + 1)
+  return { qty, price, total, name: Math.max(width - qty - price - total, 0) }
 }
 
 export function buildReceipt(input: ReceiptInput): ReceiptLine[] {
@@ -139,7 +155,11 @@ export function buildReceipt(input: ReceiptInput): ReceiptLine[] {
     lines.push({ text: '-'.repeat(width), align: 'left' })
   }
   const left = (text: string, bold = false): void => {
-    lines.push({ text, align: 'left', bold })
+    // The printer breaks a long line wherever the paper ends; breaking it here
+    // keeps the preview the same as the paper.
+    for (const l of text.length > width ? wrap(text, width) : [text]) {
+      lines.push({ text: l, align: 'left', bold })
+    }
   }
   const centred = (text: string, bold = false): void => {
     for (const l of wrap(text, width)) lines.push({ text: l, align: 'center', bold })
@@ -165,12 +185,16 @@ export function buildReceipt(input: ReceiptInput): ReceiptLine[] {
   rule()
 
   // ── Items ────────────────────────────────────────────────
-  const c = itemColumns(width)
+  const c = itemColumns(width, items)
+  // Without the currency where the column is too narrow for it (58mm paper). The
+  // totals below carry it either way.
+  const heading = (word: string, column: number): string =>
+    (`${word}(${cur})`.length < column ? `${word}(${cur})` : word).padStart(column)
   left(
     'Item'.padEnd(c.name) +
       centre('Qty', c.qty).padEnd(c.qty) +
-      `Price(${cur})`.padStart(c.price) +
-      `Total(${cur})`.padStart(c.total),
+      heading('Price', c.price) +
+      heading('Total', c.total),
     true
   )
 
@@ -180,7 +204,9 @@ export function buildReceipt(input: ReceiptInput): ReceiptLine[] {
     const price = item.unit_price.toFixed(2).padStart(c.price)
     const total = item.line_total.toFixed(2).padStart(c.total)
 
-    if (item.product_name.length <= c.name) {
+    // Shorter than the column, not equal to it: a name that fills it runs into a
+    // three-digit quantity.
+    if (item.product_name.length < c.name) {
       left(item.product_name.padEnd(c.name) + qty + price + total)
     } else {
       // Full name on its own line(s), figures underneath. Truncating to the column
@@ -205,8 +231,10 @@ export function buildReceipt(input: ReceiptInput): ReceiptLine[] {
     // labelled its historical VAT amount with today's rate — a receipt reprinted
     // after a rate change stated a percentage that never applied to it. Derived
     // from the sale's own figures instead: VAT was extracted from the gross, so
-    // rate = tax / (gross - tax).
-    const net = sale.subtotal - sale.tax_amount
+    // rate = tax / (gross - tax). The gross is the TOTAL, after the sale
+    // discount: VAT is extracted from what was paid, so measuring it against the
+    // pre-discount subtotal printed 15.9% for an 18% sale with 10% off.
+    const net = sale.total - sale.tax_amount
     const derived = net > 0 ? (sale.tax_amount / net) * 100 : null
     const shown =
       derived !== null && Number.isFinite(derived)
@@ -220,13 +248,15 @@ export function buildReceipt(input: ReceiptInput): ReceiptLine[] {
 
   // Double-width characters occupy two columns, so this row is laid out against
   // half the width. The amount is never clipped — that misprinted the grand total
-  // on any sale of Rs. 10,000 or more.
-  lines.push({
-    text: amountRow('TOTAL:', `${cur}${sale.total.toFixed(2)}`, Math.floor(width / 2)),
-    align: 'left',
-    bold: true,
-    double: true
-  })
+  // on any sale of Rs. 10,000 or more. Nor is the label: on 58mm paper such a total
+  // leaves too little room for it, and goes on the next line.
+  const half = Math.floor(width / 2)
+  const grandTotal = `${cur}${sale.total.toFixed(2)}`
+  const totalRows =
+    'TOTAL:'.length + 1 + grandTotal.length <= half
+      ? [amountRow('TOTAL:', grandTotal, half)]
+      : ['TOTAL:', grandTotal.padStart(half)]
+  for (const text of totalRows) lines.push({ text, align: 'left', bold: true, double: true })
   rule()
 
   // ── Payment ──────────────────────────────────────────────

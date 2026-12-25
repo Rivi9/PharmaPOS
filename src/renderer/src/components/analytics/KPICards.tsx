@@ -30,24 +30,30 @@ interface Baseline {
   avgTransaction: number
 }
 
-/** Average per trading day over the history, excluding today. */
+/** Average per trading day over the history, excluding today. The history lists
+ *  every day; one with no sales and no refunds (the shop was shut) is not a
+ *  trading day and would drag the average down. */
 function baselineFrom(history: DailySalesMetric[], today: string | undefined): Baseline | null {
-  const prior = history.filter((d) => d.date !== today)
+  const prior = history.filter(
+    (d) => d.date !== today && (d.transaction_count > 0 || d.total_sales !== 0)
+  )
   if (prior.length === 0) return null
   const sum = prior.reduce(
     (acc, d) => ({
       sales: acc.sales + d.total_sales,
       profit: acc.profit + d.total_profit,
       items: acc.items + d.items_sold,
-      tx: acc.tx + d.transaction_count
+      tx: acc.tx + d.transaction_count,
+      // Not from total_sales: refunds come off that, and an average sale has none.
+      sold: acc.sold + d.avg_transaction * d.transaction_count
     }),
-    { sales: 0, profit: 0, items: 0, tx: 0 }
+    { sales: 0, profit: 0, items: 0, tx: 0, sold: 0 }
   )
   return {
     sales: sum.sales / prior.length,
     profit: sum.profit / prior.length,
     items: sum.items / prior.length,
-    avgTransaction: sum.tx > 0 ? sum.sales / sum.tx : 0
+    avgTransaction: sum.tx > 0 ? sum.sold / sum.tx : 0
   }
 }
 
@@ -162,10 +168,13 @@ export function KPICards({ metrics, isLoading, history = [] }: KPICardsProps): R
   return (
     <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
       <KpiTile
-        title="Total Sales"
+        // Net: excluding VAT, after discounts and refunds — what the Sales Report
+        // and the P&L call net sales, read from the same rollup.
+        title="Net Sales"
         icon={DollarSign}
         value={formatCurrency(sales, sym)}
-        footnote={`${txCount} transactions`}
+        valueClassName={sales < 0 ? 'text-destructive' : undefined}
+        footnote={`excl. VAT, after refunds · ${txCount} ${txCount === 1 ? 'sale' : 'sales'}`}
         current={sales}
         baseline={baseline?.sales}
       />
@@ -175,11 +184,13 @@ export function KPICards({ metrics, isLoading, history = [] }: KPICardsProps): R
         value={formatCurrency(profit, sym)}
         valueClassName={profit < 0 ? 'text-destructive' : 'text-success'}
         footnote={
-          !metrics || metrics.total_sales <= 0
+          !metrics || (metrics.total_sales === 0 && metrics.total_profit === 0)
             ? 'No data'
-            : metrics.total_cost <= 0
-              ? 'Cost price not set'
-              : `${((metrics.total_profit / metrics.total_sales) * 100).toFixed(1)}% margin`
+            : metrics.total_sales <= 0
+              ? 'Refunds exceed sales'
+              : metrics.total_cost <= 0
+                ? 'Cost price not set'
+                : `${((metrics.total_profit / metrics.total_sales) * 100).toFixed(1)}% margin`
         }
         current={profit}
         baseline={baseline?.profit}
@@ -188,7 +199,11 @@ export function KPICards({ metrics, isLoading, history = [] }: KPICardsProps): R
         title="Items Sold"
         icon={Package}
         value={String(items)}
-        footnote={`Avg. ${(items / (txCount || 1)).toFixed(1)} per sale`}
+        footnote={
+          items < 0
+            ? 'More returned than sold'
+            : `Avg. ${(items / (txCount || 1)).toFixed(1)} per sale`
+        }
         current={items}
         baseline={baseline?.items}
       />
@@ -196,7 +211,7 @@ export function KPICards({ metrics, isLoading, history = [] }: KPICardsProps): R
         title="Avg Transaction"
         icon={ShoppingCart}
         value={formatCurrency(avgTx, sym)}
-        footnote="Per customer"
+        footnote="Per sale"
         current={avgTx}
         baseline={baseline?.avgTransaction}
       />

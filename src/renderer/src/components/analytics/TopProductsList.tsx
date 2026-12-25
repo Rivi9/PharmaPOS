@@ -32,7 +32,9 @@ export function TopProductsList({ products, isLoading }: TopProductsListProps): 
     <Card>
       <CardHeader>
         <CardTitle className="text-lg font-semibold">Top Products</CardTitle>
-        <CardDescription>Best sellers by revenue over the past week</CardDescription>
+        <CardDescription>
+          Best sellers by net revenue (excl. VAT) over the last 7 days, after refunds
+        </CardDescription>
       </CardHeader>
       <CardContent>
         {isLoading ? (
@@ -61,26 +63,33 @@ export function TopProductsList({ products, isLoading }: TopProductsListProps): 
         ) : (
           <ol className="flex flex-col gap-1">
             {products.map((product, index) => {
-              const share = topRevenue > 0 ? (product.total_revenue / topRevenue) * 100 : 0
+              // Below zero when more of it was refunded than sold: no bar, no trophy.
+              const earned = product.total_revenue > 0
+              const share = earned ? (product.total_revenue / topRevenue) * 100 : 0
               return (
                 <li key={product.product_id} className="flex items-center gap-3 py-2">
                   <span
                     className={cn(
                       'flex size-10 shrink-0 items-center justify-center rounded-full text-base font-semibold tabular-nums',
-                      index === 0
+                      earned && index === 0
                         ? 'bg-primary text-primary-foreground'
-                        : index < 3
+                        : earned && index < 3
                           ? 'bg-accent text-accent-foreground'
                           : 'bg-muted text-muted-foreground'
                     )}
                     aria-label={`Rank ${index + 1}`}
                   >
-                    {index < 3 ? <Trophy className="size-5" /> : index + 1}
+                    {earned && index < 3 ? <Trophy className="size-5" /> : index + 1}
                   </span>
                   <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                     <div className="flex items-baseline justify-between gap-3">
                       <p className="truncate text-base font-medium">{product.product_name}</p>
-                      <p className="shrink-0 text-base font-semibold tabular-nums">
+                      <p
+                        className={cn(
+                          'shrink-0 text-base font-semibold tabular-nums',
+                          product.total_revenue < 0 && 'text-destructive'
+                        )}
+                      >
                         {formatCurrency(product.total_revenue, sym)}
                       </p>
                     </div>
@@ -92,7 +101,9 @@ export function TopProductsList({ products, isLoading }: TopProductsListProps): 
                     </div>
                     <div className="flex items-baseline justify-between gap-3 text-sm">
                       <span className="text-muted-foreground">
-                        {product.total_quantity} units sold
+                        {product.total_quantity < 0
+                          ? `${-product.total_quantity} more units returned than sold`
+                          : `${product.total_quantity} units sold`}
                       </span>
                       <span
                         className={cn(

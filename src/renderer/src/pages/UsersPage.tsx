@@ -1,11 +1,24 @@
 import { useEffect, useState } from 'react'
-import { Plus, RefreshCw, ShieldCheck, UserCheck, Users, UserRound } from 'lucide-react'
+import {
+  CircleAlert,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
+  Users,
+  UserRound
+} from 'lucide-react'
+import { Alert, AlertDescription } from '@renderer/components/ui/alert'
+import { usePermission } from '@renderer/hooks/usePermission'
+import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { UsersTable } from '@renderer/components/users/UsersTable'
 import { UserFormModal } from '@renderer/components/users/UserFormModal'
+import { OpenShiftsCard } from '@renderer/components/users/OpenShiftsCard'
 import { useAuthStore } from '@renderer/stores/authStore'
 import { cn } from '@renderer/lib/utils'
+import type { OpenShift } from '../../../shared/shifts'
 
 export interface User {
   id: string
@@ -28,23 +41,29 @@ interface UserStats {
 export function UsersPage(): React.JSX.Element {
   const [users, setUsers] = useState<User[]>([])
   const [stats, setStats] = useState<UserStats | null>(null)
+  const [openShifts, setOpenShifts] = useState<OpenShift[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [showFormModal, setShowFormModal] = useState(false)
   const [editingUser, setEditingUser] = useState<User | null>(null)
+  const [loadError, setLoadError] = useState('')
+  const canCreate = usePermission('users:create')
 
   const currentUserId = useAuthStore((s) => s.user?.id ?? '')
 
   const loadUsers = async (): Promise<void> => {
     setIsLoading(true)
     try {
-      const [userList, userStats] = await Promise.all([
+      const [userList, userStats, shifts] = await Promise.all([
         window.electron.users.list(currentUserId),
-        window.electron.users.stats()
+        window.electron.users.stats(),
+        window.electron.shifts.listOpen()
       ])
       setUsers(userList)
       setStats(userStats)
+      setOpenShifts(shifts.filter((shift) => !shift.is_own))
+      setLoadError('')
     } catch (error) {
-      console.error('Failed to load users:', error)
+      setLoadError(ipcErrorMessage(error, 'Could not load the users'))
     } finally {
       setIsLoading(false)
     }
@@ -84,15 +103,17 @@ export function UsersPage(): React.JSX.Element {
             <RefreshCw className={cn('size-5', isLoading && 'animate-spin')} />
             Refresh
           </Button>
-          <Button
-            onClick={() => {
-              setEditingUser(null)
-              setShowFormModal(true)
-            }}
-          >
-            <Plus className="size-5" />
-            Add User
-          </Button>
+          {canCreate && (
+            <Button
+              onClick={() => {
+                setEditingUser(null)
+                setShowFormModal(true)
+              }}
+            >
+              <Plus className="size-5" />
+              Add User
+            </Button>
+          )}
         </div>
       </div>
 
@@ -118,16 +139,33 @@ export function UsersPage(): React.JSX.Element {
           ))}
         </div>
 
-        <UsersTable
-          users={users}
-          userId={currentUserId}
-          isLoading={isLoading && users.length === 0}
-          onEdit={(user) => {
-            setEditingUser(user)
-            setShowFormModal(true)
-          }}
-          onRefresh={loadUsers}
-        />
+        {loadError && (
+          <Alert variant="destructive" className="border-destructive/30 bg-destructive/10">
+            <CircleAlert />
+            <AlertDescription className="text-base font-medium">
+              {loadError}
+              <Button variant="outline" className="mt-2" onClick={loadUsers}>
+                Try again
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        <OpenShiftsCard shifts={openShifts} onClosed={loadUsers} />
+
+        {/* A list that failed to load is not an empty one: no "No users yet". */}
+        {!(loadError && users.length === 0) && (
+          <UsersTable
+            users={users}
+            userId={currentUserId}
+            isLoading={isLoading && users.length === 0}
+            onEdit={(user) => {
+              setEditingUser(user)
+              setShowFormModal(true)
+            }}
+            onRefresh={loadUsers}
+          />
+        )}
       </div>
 
       <UserFormModal

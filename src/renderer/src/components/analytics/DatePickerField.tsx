@@ -1,11 +1,10 @@
 import { useState } from 'react'
-import { format } from 'date-fns'
 import { CalendarDays } from 'lucide-react'
 import type { Matcher } from 'react-day-picker'
 import { Button } from '@renderer/components/ui/button'
 import { Calendar } from '@renderer/components/ui/calendar'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
-import { localDateString } from '../../../../shared/dates'
+import { formatDisplayDate, localDateString } from '../../../../shared/dates'
 import { parseLocalDate } from './chart-helpers'
 
 interface DatePickerFieldProps {
@@ -42,7 +41,7 @@ export function DatePickerField({
           className="w-full justify-start gap-3 px-4 text-left font-normal tabular-nums"
         >
           <CalendarDays className="text-muted-foreground" />
-          {selected ? format(selected, 'EEE, d MMM yyyy') : 'Pick a date'}
+          {formatDisplayDate(value) || 'Pick a date'}
         </Button>
       </PopoverTrigger>
       <PopoverContent className="w-auto p-0" align="start">

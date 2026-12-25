@@ -43,6 +43,7 @@ import {
   DialogTitle
 } from '@renderer/components/ui/dialog'
 import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '@renderer/components/ui/empty'
 import { useConfirm } from '@renderer/hooks/useConfirm'
 import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { localDateString } from '../../../shared/dates'
@@ -52,6 +53,16 @@ import { localDateString } from '../../../shared/dates'
  * equals one round trip, rather than fetching thousands and paging in the client.
  */
 const PAGE_SIZE = 50
+
+/** An imported row skipped because the product already exists (see inventory-import.ts). */
+interface SkippedImportRow {
+  row: number
+  name: string
+  matchedBy: 'barcode' | 'sku' | 'name'
+  code: string
+  existingName: string
+  existingDiscontinued: boolean
+}
 
 /**
  * Server-side pager. The tables carry their own client-side pagination, but that
@@ -92,18 +103,43 @@ function ServerPager({
 /** The rounded panel each tab's table sits in; the inner div is the scroller. */
 function TablePanel({
   children,
-  footer
+  footer,
+  failed,
+  onRetry
 }: {
   children: React.ReactNode
   footer?: React.ReactNode
+  /** The list could not be read and there is nothing older to show. */
+  failed?: boolean
+  onRetry: () => void
 }): React.JSX.Element {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border bg-card shadow-xs">
-      <div className="min-h-0 flex-1 overflow-auto overscroll-contain">{children}</div>
+      <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
+        {failed ? (
+          // Not the table's empty state: "create your first product" over a
+          // database that would not answer is untrue.
+          <Empty className="py-16">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <CircleAlert />
+              </EmptyMedia>
+              <EmptyTitle>Could not load this list</EmptyTitle>
+            </EmptyHeader>
+            <Button variant="outline" onClick={onRetry}>
+              Try again
+            </Button>
+          </Empty>
+        ) : (
+          children
+        )}
+      </div>
       {footer}
     </div>
   )
 }
+
+type ListName = 'products' | 'lowStock' | 'categories' | 'suppliers' | 'batches'
 
 export function InventoryPage(): React.JSX.Element {
   const { user } = useAuthStore()
@@ -138,6 +174,9 @@ export function InventoryPage(): React.JSX.Element {
   // confirmation promises they can be restored "from the Discontinued filter",
   // and this is that filter (it went missing when the search moved into SQL).
   const [showDiscontinued, setShowDiscontinued] = useState(false)
+  // Batches sold down to zero are hidden by default but never unreachable: they
+  // still carry what the stock cost, and their history is the recall trail.
+  const [showSoldOut, setShowSoldOut] = useState(false)
 
   // Server-side paging for the two tables that can hold thousands of rows.
   const [productPage, setProductPage] = useState(0)
@@ -155,7 +194,11 @@ export function InventoryPage(): React.JSX.Element {
    * shown "No products found — create your first product". An empty catalogue and
    * a database that would not answer must not look the same.
    */
-  const [loadError, setLoadError] = useState('')
+  const [loadErrors, setLoadErrors] = useState<Partial<Record<ListName, string>>>({})
+  // Per list, so one list loading cannot hide another's failure.
+  const setLoadError = (list: ListName, message: string): void =>
+    setLoadErrors((prev) => ({ ...prev, [list]: message }))
+  const loadError = Object.values(loadErrors).find(Boolean)
 
   // Selected items for editing
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
@@ -176,7 +219,7 @@ export function InventoryPage(): React.JSX.Element {
   }, [productSearch, showDiscontinued])
   useEffect(() => {
     setBatchPage(0)
-  }, [batchSearch])
+  }, [batchSearch, showSoldOut])
 
   useEffect(() => {
     const timer = setTimeout(loadProducts, productSearch ? 250 : 0)
@@ -188,7 +231,7 @@ export function InventoryPage(): React.JSX.Element {
     const timer = setTimeout(loadStockBatches, batchSearch ? 250 : 0)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchSearch, batchPage])
+  }, [batchSearch, batchPage, showSoldOut])
 
   const loadAllData = async (): Promise<void> => {
     await Promise.all([
@@ -216,12 +259,12 @@ export function InventoryPage(): React.JSX.Element {
       if (result.success) {
         setProducts(result.data.rows)
         setProductTotal(result.data.total)
-        setLoadError('')
+        setLoadError('products', '')
       } else {
-        setLoadError(result.error || 'Could not read the product list')
+        setLoadError('products', result.error || 'Could not read the product list')
       }
     } catch (error) {
-      setLoadError(ipcErrorMessage(error, 'Could not read the product list'))
+      setLoadError('products', ipcErrorMessage(error, 'Could not read the product list'))
     } finally {
       setProductLoading(false)
     }
@@ -230,30 +273,36 @@ export function InventoryPage(): React.JSX.Element {
   const loadLowStockProducts = async (): Promise<void> => {
     try {
       const result = await window.electron.getLowStockProducts(userId)
-      if (result.success) setLowStockProducts(result.data)
-      else setLoadError(result.error || 'Could not read the low-stock list')
+      if (result.success) {
+        setLowStockProducts(result.data)
+        setLoadError('lowStock', '')
+      } else setLoadError('lowStock', result.error || 'Could not read the low-stock list')
     } catch (error) {
-      setLoadError(ipcErrorMessage(error, 'Could not read the low-stock list'))
+      setLoadError('lowStock', ipcErrorMessage(error, 'Could not read the low-stock list'))
     }
   }
 
   const loadCategories = async (): Promise<void> => {
     try {
       const result = await window.electron.listCategories(userId)
-      if (result.success) setCategories(result.data)
-      else setLoadError(result.error || 'Could not read the categories')
+      if (result.success) {
+        setCategories(result.data)
+        setLoadError('categories', '')
+      } else setLoadError('categories', result.error || 'Could not read the categories')
     } catch (error) {
-      setLoadError(ipcErrorMessage(error, 'Could not read the categories'))
+      setLoadError('categories', ipcErrorMessage(error, 'Could not read the categories'))
     }
   }
 
   const loadSuppliers = async (): Promise<void> => {
     try {
       const result = await window.electron.listSuppliers(userId)
-      if (result.success) setSuppliers(result.data)
-      else setLoadError(result.error || 'Could not read the suppliers')
+      if (result.success) {
+        setSuppliers(result.data)
+        setLoadError('suppliers', '')
+      } else setLoadError('suppliers', result.error || 'Could not read the suppliers')
     } catch (error) {
-      setLoadError(ipcErrorMessage(error, 'Could not read the suppliers'))
+      setLoadError('suppliers', ipcErrorMessage(error, 'Could not read the suppliers'))
     }
   }
 
@@ -263,17 +312,18 @@ export function InventoryPage(): React.JSX.Element {
       const result = await window.electron.listStockBatchesPage(userId, {
         search: batchSearch || undefined,
         limit: PAGE_SIZE,
-        offset: batchPage * PAGE_SIZE
+        offset: batchPage * PAGE_SIZE,
+        includeSoldOut: showSoldOut || undefined
       })
       if (result.success) {
         setStockBatches(result.data.rows)
         setBatchTotal(result.data.total)
-        setLoadError('')
+        setLoadError('batches', '')
       } else {
-        setLoadError(result.error || 'Could not read the stock batches')
+        setLoadError('batches', result.error || 'Could not read the stock batches')
       }
     } catch (error) {
-      setLoadError(ipcErrorMessage(error, 'Could not read the stock batches'))
+      setLoadError('batches', ipcErrorMessage(error, 'Could not read the stock batches'))
     } finally {
       setBatchLoading(false)
     }
@@ -285,7 +335,12 @@ export function InventoryPage(): React.JSX.Element {
       const result = await window.electron.updateProduct(userId, selectedProduct.id, data)
       if (!result.success) throw new Error(result.error || 'Save failed')
       if (result.success) {
-        toast.success('Product updated')
+        const kept: number = result.data?.batchesKeepingPrice ?? 0
+        toast.success('Product updated', {
+          description: kept
+            ? `${kept} ${kept === 1 ? 'batch keeps its' : 'batches keep their'} own price`
+            : undefined
+        })
         await loadProducts()
         await loadLowStockProducts()
         setProductDialogOpen(false)
@@ -309,7 +364,7 @@ export function InventoryPage(): React.JSX.Element {
     const result = await window.electron.reactivateProduct(userId, product.id)
     if (result.success) {
       toast.success(`${product.name} restored`)
-      await Promise.all([loadProducts(), loadStockBatches()])
+      await Promise.all([loadProducts(), loadStockBatches(), loadLowStockProducts()])
     } else {
       await notify('Could not restore the product', result.error)
     }
@@ -332,8 +387,8 @@ export function InventoryPage(): React.JSX.Element {
     const result = await window.electron.deleteProduct(userId, product.id)
     if (result.success) {
       toast.success(`${product.name} discontinued`)
-      // Reload batches too — the deleted product's batches are now stale.
-      await Promise.all([loadProducts(), loadStockBatches()])
+      // Reload batches too — they are now badged as discontinued.
+      await Promise.all([loadProducts(), loadStockBatches(), loadLowStockProducts()])
     } else {
       await notify('Could not discontinue the product', result.error)
     }
@@ -429,6 +484,16 @@ export function InventoryPage(): React.JSX.Element {
     }
   }
 
+  const handleSupplierReactivate = async (supplier: Supplier): Promise<void> => {
+    const result = await window.electron.updateSupplier(userId, supplier.id, { is_active: 1 })
+    if (result.success) {
+      toast.success(`${supplier.name} reactivated`)
+      await loadSuppliers()
+    } else {
+      await notify('Could not reactivate the supplier', result.error)
+    }
+  }
+
   // Stock batch handlers
   const handleBatchSubmit = async (data: Record<string, unknown>): Promise<void> => {
     if (selectedBatch) {
@@ -484,6 +549,8 @@ export function InventoryPage(): React.JSX.Element {
   const [importResult, setImportResult] = useState<{
     imported: number
     batchesCreated?: number
+    skipped: SkippedImportRow[]
+    skippedCount: number
     errors: string[]
     errorsTruncated?: number
     totalRows?: number
@@ -502,6 +569,8 @@ export function InventoryPage(): React.JSX.Element {
         setImportResult({
           imported: result.imported,
           batchesCreated: result.batchesCreated,
+          skipped: result.skipped ?? [],
+          skippedCount: result.skippedCount ?? 0,
           errors: result.errors ?? [],
           errorsTruncated: result.errorsTruncated,
           totalRows: result.totalRows
@@ -561,7 +630,7 @@ export function InventoryPage(): React.JSX.Element {
   const countText = 'whitespace-nowrap text-sm text-muted-foreground tabular-nums'
 
   return (
-    <div className="flex h-full flex-col gap-4 bg-canvas p-6">
+    <div className="flex h-full flex-col gap-4 bg-canvas p-4 xl:p-6">
       <div>
         <h1 className="text-2xl font-semibold">Inventory Management</h1>
         <p className="text-base text-muted-foreground">
@@ -576,6 +645,9 @@ export function InventoryPage(): React.JSX.Element {
           <CircleAlert />
           <AlertDescription className="text-base font-medium">
             {loadError} — the list below may be incomplete or out of date.
+            <Button variant="outline" className="mt-2" onClick={loadAllData}>
+              Try again
+            </Button>
           </AlertDescription>
         </Alert>
       )}
@@ -589,8 +661,11 @@ export function InventoryPage(): React.JSX.Element {
         </TabsList>
 
         <TabsContent value="products" className="flex min-h-0 flex-1 flex-col gap-4">
+          {/* min-w on the search side: without it, on a 1024px screen the action
+              buttons squeezed the search box to nothing and the count and the
+              switch drew over it. Now the buttons wrap to a second row instead. */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-center gap-4">
+            <div className="flex min-w-[26rem] flex-1 items-center gap-4">
               <SearchInput
                 aria-label="Search products"
                 placeholder="Search products by name, SKU, barcode..."
@@ -642,6 +717,8 @@ export function InventoryPage(): React.JSX.Element {
           </div>
           <TablePanel
             footer={<ServerPager page={productPage} total={productTotal} onPage={setProductPage} />}
+            failed={!!loadErrors.products && products.length === 0}
+            onRetry={loadAllData}
           >
             <ProductsTable
               products={filteredProducts}
@@ -656,7 +733,7 @@ export function InventoryPage(): React.JSX.Element {
 
         <TabsContent value="categories" className="flex min-h-0 flex-1 flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-center gap-4">
+            <div className="flex min-w-[26rem] flex-1 items-center gap-4">
               <SearchInput
                 aria-label="Search categories"
                 placeholder="Search categories by name..."
@@ -678,7 +755,10 @@ export function InventoryPage(): React.JSX.Element {
               Add Category
             </Button>
           </div>
-          <TablePanel>
+          <TablePanel
+            failed={!!loadErrors.categories && categories.length === 0}
+            onRetry={loadAllData}
+          >
             <CategoriesTable
               categories={filteredCategories}
               onEdit={handleCategoryEdit}
@@ -690,7 +770,7 @@ export function InventoryPage(): React.JSX.Element {
 
         <TabsContent value="suppliers" className="flex min-h-0 flex-1 flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-center gap-4">
+            <div className="flex min-w-[26rem] flex-1 items-center gap-4">
               <SearchInput
                 aria-label="Search suppliers"
                 placeholder="Search suppliers by name, contact..."
@@ -712,11 +792,15 @@ export function InventoryPage(): React.JSX.Element {
               Add Supplier
             </Button>
           </div>
-          <TablePanel>
+          <TablePanel
+            failed={!!loadErrors.suppliers && suppliers.length === 0}
+            onRetry={loadAllData}
+          >
             <SuppliersTable
               suppliers={filteredSuppliers}
               onEdit={handleSupplierEdit}
               onDelete={handleSupplierDelete}
+              onReactivate={handleSupplierReactivate}
               searching={!!supplierSearch}
             />
           </TablePanel>
@@ -724,7 +808,7 @@ export function InventoryPage(): React.JSX.Element {
 
         <TabsContent value="stock" className="flex min-h-0 flex-1 flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-center gap-4">
+            <div className="flex min-w-[26rem] flex-1 items-center gap-4">
               <SearchInput
                 aria-label="Search batches"
                 placeholder="Search batches by product, batch number..."
@@ -743,18 +827,33 @@ export function InventoryPage(): React.JSX.Element {
                     : `Showing ${batchPage * PAGE_SIZE + 1}–${Math.min((batchPage + 1) * PAGE_SIZE, batchTotal)} of ${batchTotal}${batchSearch ? ' matching' : ''} batches`}
               </div>
             </div>
-            <Button
-              onClick={() => {
-                setSelectedBatch(null)
-                setBatchDialogOpen(true)
-              }}
-            >
-              <Plus className="size-5" />
-              Receive Stock
-            </Button>
+            <div className="flex items-center gap-2">
+              <Label
+                htmlFor="show-empty-batches"
+                className="h-12 cursor-pointer gap-3 rounded-lg px-3 text-base font-normal"
+              >
+                <Switch
+                  id="show-empty-batches"
+                  checked={showSoldOut}
+                  onCheckedChange={setShowSoldOut}
+                />
+                Show empty batches
+              </Label>
+              <Button
+                onClick={() => {
+                  setSelectedBatch(null)
+                  setBatchDialogOpen(true)
+                }}
+              >
+                <Plus className="size-5" />
+                Receive Stock
+              </Button>
+            </div>
           </div>
           <TablePanel
             footer={<ServerPager page={batchPage} total={batchTotal} onPage={setBatchPage} />}
+            failed={!!loadErrors.batches && stockBatches.length === 0}
+            onRetry={loadAllData}
           >
             <StockBatchesTable
               batches={filteredBatches}
@@ -822,14 +921,21 @@ export function InventoryPage(): React.JSX.Element {
 
       {/* Import Result Dialog */}
       <Dialog open={!!importResult} onOpenChange={() => setImportResult(null)}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader className="pr-10">
+        <DialogContent className="sm:max-w-lg" keepOpenOnOutsideClick>
+          <DialogHeader>
             <DialogTitle className="text-xl font-semibold">Excel Import Complete</DialogTitle>
             <DialogDescription className="sr-only">Result of the Excel import</DialogDescription>
           </DialogHeader>
           {importResult && (
             <div className="space-y-4">
-              {importResult.imported > 0 ? (
+              {importResult.imported === 0 &&
+              importResult.errors.length === 0 &&
+              importResult.skippedCount > 0 ? (
+                <p className="flex items-center gap-2 text-base font-medium">
+                  <CircleCheck className="size-5 shrink-0 text-muted-foreground" />
+                  Nothing new to import — every product in the sheet already exists.
+                </p>
+              ) : importResult.imported > 0 ? (
                 <p className="flex items-center gap-2 text-base font-medium text-success">
                   <CircleCheck className="size-5 shrink-0" />
                   <span>
@@ -855,6 +961,34 @@ export function InventoryPage(): React.JSX.Element {
                     import the sheet again.
                   </p>
                 </>
+              )}
+              {importResult.skippedCount > 0 && (
+                <div>
+                  <p className="mb-2 text-base font-medium">
+                    {importResult.skippedCount} row{importResult.skippedCount !== 1 ? 's' : ''}{' '}
+                    skipped — already in the catalogue, left unchanged and no stock added:
+                  </p>
+                  <ul
+                    aria-label="Skipped rows"
+                    className="max-h-48 space-y-1 overflow-y-auto overscroll-contain rounded-xl border bg-muted/40 p-3 text-sm text-muted-foreground"
+                  >
+                    {importResult.skipped.map((s) => (
+                      <li key={s.row}>
+                        Skipped — already exists (row {s.row}, {s.name},{' '}
+                        {s.matchedBy === 'name'
+                          ? 'same name, generic name and unit'
+                          : `${s.matchedBy === 'barcode' ? 'barcode' : 'SKU'} ${s.code}`}
+                        {s.existingName !== s.name ? ` — matches "${s.existingName}"` : ''}
+                        {s.existingDiscontinued ? ', discontinued' : ''})
+                      </li>
+                    ))}
+                  </ul>
+                  {importResult.skippedCount > importResult.skipped.length && (
+                    <p className="mt-2 text-sm font-medium text-muted-foreground">
+                      …and {importResult.skippedCount - importResult.skipped.length} more not shown.
+                    </p>
+                  )}
+                </div>
               )}
               {importResult.errors.length > 0 && (
                 <div>

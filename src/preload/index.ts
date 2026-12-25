@@ -1,5 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC_CHANNELS } from '../main/ipc/channels'
+import type {
+  RefundPreview,
+  SaleDetail,
+  SaleListRow,
+  SalesPageQuery
+} from '../shared/sales-history'
+import type { OpenShift } from '../shared/shifts'
 
 const electronAPI = {
   // Auth
@@ -58,11 +65,21 @@ const electronAPI = {
     restock?: boolean
   }) => ipcRenderer.invoke(IPC_CHANNELS.SALE_REFUND, params),
 
+  // Sales screen. No user id: the main process authorises from the session.
+  sales: {
+    listPage: (query: SalesPageQuery): Promise<{ rows: SaleListRow[]; total: number }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SALE_LIST_PAGE, query),
+    detail: (saleId: string): Promise<SaleDetail | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SALE_DETAIL, saleId),
+    refundPreview: (params: {
+      saleId: string
+      items: Array<{ product_id: string; quantity: number; product_name?: string }>
+    }): Promise<RefundPreview> => ipcRenderer.invoke(IPC_CHANNELS.SALE_REFUND_PREVIEW, params)
+  },
+
   // Stock
   checkStockAvailability: (productId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.STOCK_CHECK_AVAILABILITY, productId),
-  deductStock: (productId: string, quantity: number) =>
-    ipcRenderer.invoke(IPC_CHANNELS.STOCK_DEDUCT, { productId, quantity }),
 
   // Inventory - Products
   // `_userId` is vestigial on these two: the handler resolves the acting user
@@ -74,7 +91,7 @@ const electronAPI = {
   ) => ipcRenderer.invoke(IPC_CHANNELS.PRODUCT_LIST_PAGE, query ?? {}),
   listStockBatchesPage: (
     _userId: string,
-    query?: { search?: string; limit?: number; offset?: number }
+    query?: { search?: string; limit?: number; offset?: number; includeSoldOut?: boolean }
   ) => ipcRenderer.invoke(IPC_CHANNELS.STOCK_BATCH_LIST_PAGE, query ?? {}),
   listProducts: (userId: string) => ipcRenderer.invoke(IPC_CHANNELS.PRODUCT_LIST, { userId }),
   createProduct: (userId: string, data: unknown) =>
@@ -188,6 +205,11 @@ const electronAPI = {
     listLocal: (userId: string) => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_LIST_LOCAL, userId),
     deleteLocal: (userId: string, backupPath: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_DELETE_LOCAL, { userId, backupPath }),
+    // Both open a native dialog in the main process and resolve null when it is cancelled.
+    copyToFolder: (backupPath: string): Promise<{ path: string; sameDisk: boolean } | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_COPY_TO_FOLDER, { backupPath }),
+    chooseRestoreFile: (): Promise<{ path: string; name: string; size: number } | null> =>
+      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_CHOOSE_RESTORE_FILE),
 
     driveAuth: (userId: string, accessToken: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_DRIVE_AUTH, { userId, accessToken }),
@@ -204,8 +226,16 @@ const electronAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_START, userId),
     schedulerStop: (userId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STOP, userId),
-    schedulerStatus: (userId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STATUS, userId)
+    schedulerStatus: (
+      userId: string
+    ): Promise<{
+      enabled: boolean
+      running: boolean
+      lastBackup: string | null
+      lastError: string | null
+      nextRun: string | null
+      recoveryKeyReplaced: boolean
+    }> => ipcRenderer.invoke(IPC_CHANNELS.BACKUP_SCHEDULER_STATUS, userId)
   },
 
   // Users
@@ -220,9 +250,6 @@ const electronAPI = {
       ipcRenderer.invoke(IPC_CHANNELS.USER_DELETE, { userId, id, reactivate }),
     changePassword: (userId: string, id: string, password: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.USER_CHANGE_PASSWORD, { userId, id, password }),
-    verifyPassword: (username: string, password: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.USER_VERIFY_PASSWORD, { username, password }),
-    verifyPin: (pin: string) => ipcRenderer.invoke(IPC_CHANNELS.USER_VERIFY_PIN, pin),
     stats: () => ipcRenderer.invoke(IPC_CHANNELS.USER_STATS),
 
     checkPermission: (role: string, permission: string) =>
@@ -240,7 +267,10 @@ const electronAPI = {
     printReceipt: (data: unknown) => ipcRenderer.invoke(IPC_CHANNELS.PRINTER_PRINT_RECEIPT, data),
     printShiftReport: (data: unknown) =>
       ipcRenderer.invoke(IPC_CHANNELS.PRINTER_PRINT_SHIFT_REPORT, data),
-    openDrawer: () => ipcRenderer.invoke(IPC_CHANNELS.PRINTER_OPEN_DRAWER)
+    // `notConfigured` is only present when no printer was ever set up, so there is
+    // no drawer to open. A printer that is set up but not answering is a fault.
+    openDrawer: (): Promise<{ success: boolean; notConfigured?: true; error?: string }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.PRINTER_OPEN_DRAWER)
   },
 
   // Setup
@@ -252,9 +282,16 @@ const electronAPI = {
 
   // Customers
   customers: {
-    list: (search?: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_LIST, search),
+    list: (search?: string, includeRemoved?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_LIST, search, includeRemoved),
+    removedByPhone: (phone: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_REMOVED_BY_PHONE, phone),
+    restore: (userId: string, id: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_RESTORE, { userId, id }),
     get: (id: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_GET, id),
     getByPhone: (phone: string) => ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_GET_BY_PHONE, phone),
+    checkoutLookup: (phone: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_CHECKOUT_LOOKUP, phone),
     create: (userId: string, data: unknown) =>
       ipcRenderer.invoke(IPC_CHANNELS.CUSTOMER_CREATE, { userId, ...(data as object) }),
     update: (userId: string, id: string, data: unknown) =>
@@ -281,17 +318,23 @@ const electronAPI = {
 
   // Shifts - Extended
   shifts: {
-    computeExpectedCash: (shiftId: string, openingCash: number) =>
-      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_COMPUTE_EXPECTED_CASH, { shiftId, openingCash }),
-    recordCashMovement: (params: {
-      userId: string
-      shiftId: string
-      type: 'in' | 'out'
-      amount: number
-      reason: string
-    }) => ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENT, params),
+    // No opening float is sent: the main process uses the one recorded on the shift.
+    computeExpectedCash: (shiftId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_COMPUTE_EXPECTED_CASH, { shiftId }),
+    // No userId or shiftId: the movement is always the signed-in user's, on
+    // their own open shift, resolved in the main process.
+    recordCashMovement: (params: { type: 'in' | 'out'; amount: number; reason: string }) =>
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENT, params),
     cashMovements: (shiftId: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENTS, shiftId)
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CASH_MOVEMENTS, shiftId),
+    // Managers and administrators only; both reject for a cashier.
+    listOpen: (): Promise<OpenShift[]> => ipcRenderer.invoke(IPC_CHANNELS.SHIFT_LIST_OPEN),
+    closeForUser: (params: {
+      shiftId: string
+      closingCash: number
+      reason: string
+    }): Promise<{ success: true; expectedCash: number; cashDifference: number }> =>
+      ipcRenderer.invoke(IPC_CHANNELS.SHIFT_CLOSE_FOR_USER, params)
   },
 
   // Pole Display (serial COM port)
@@ -316,13 +359,17 @@ const electronAPI = {
 
   // IPC Renderer for event listeners
   ipcRenderer: {
+    // Listeners are typed by their callers; `unknown[]` would reject every typed one.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     on: (channel: string, listener: (...args: any[]) => void) => {
       ipcRenderer.on(channel, listener)
     },
+    // Listeners are typed by their callers; `unknown[]` would reject every typed one.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     removeListener: (channel: string, listener: (...args: any[]) => void) => {
       ipcRenderer.removeListener(channel, listener)
     },
-    send: (channel: string, ...args: any[]) => {
+    send: (channel: string, ...args: unknown[]) => {
       ipcRenderer.send(channel, ...args)
     }
   }

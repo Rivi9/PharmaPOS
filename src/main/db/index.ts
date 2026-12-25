@@ -2,6 +2,8 @@ import { drizzle } from 'drizzle-orm/better-sqlite3'
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import * as schema from './schema'
 import migrationSql from './migrations/0000_chilly_alice.sql?raw'
+import { repairSalesLedger } from './repair-sales-ledger'
+import { DATABASE_TOO_NEW } from '../startup-problem'
 
 export type DB = BetterSQLite3Database<typeof schema>
 
@@ -22,7 +24,9 @@ export function getDb(): DB {
  * single table and, finding it, skipped everything — so a second migration file
  * would never have reached any deployed machine.
  */
-const MIGRATIONS: Array<{ version: number; sql: string }> = [
+type Sqlite = import('better-sqlite3').Database
+
+const MIGRATIONS: Array<{ version: number; sql: string; run?: (sqlite: Sqlite) => void }> = [
   {
     version: 2,
     sql: `
@@ -164,21 +168,70 @@ const MIGRATIONS: Array<{ version: number; sql: string }> = [
       SET quantity = CAST(ROUND(quantity) AS INTEGER)
       WHERE quantity <> CAST(ROUND(quantity) AS INTEGER);
     `
+  },
+  {
+    version: 9,
+    sql: `
+      -- The part of a refund paid out in cash. Every refund used to come out of
+      -- the expected drawer, so a card refund (reversed to the card, no cash
+      -- across the counter) reported the cashier short by its amount. Existing
+      -- rows follow the original tender: cash in full, card not at all, and a
+      -- mixed sale in proportion to the cash it was paid with.
+      ALTER TABLE sale_refunds ADD COLUMN cash_refunded real NOT NULL DEFAULT 0;
+      UPDATE sale_refunds
+      SET cash_refunded = COALESCE((
+        SELECT ROUND(sale_refunds.total_refunded * CASE s.payment_method
+          WHEN 'cash' THEN 1.0
+          WHEN 'mixed' THEN MAX(0.0, MIN(1.0,
+            (s.cash_received - COALESCE(s.change_given, 0)) / NULLIF(s.total, 0)))
+          ELSE 0.0 END, 2)
+        FROM sales s WHERE s.id = sale_refunds.sale_id
+      ), 0);
+    `,
+    run: repairSalesLedger
+  },
+  {
+    version: 10,
+    sql: `
+      -- The Sales screen lists every sale newest first, a page at a time. Without
+      -- this, each page sorted the whole sales table to find its 50 rows.
+      CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at);
+    `
   }
 ]
 
-const LATEST_VERSION = MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 1)
+/** The schema this version of the app works with. */
+export const LATEST_VERSION = MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 1)
+
+/** Database predates version tracking but already has the baseline schema. */
+function hasBaselineSchema(sqlite: Sqlite): boolean {
+  return Boolean(
+    sqlite.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_log'`).get()
+  )
+}
+
+/**
+ * The version `initDb` is about to upgrade this database from, or null when
+ * there is no data to upgrade: a new database, or one that is already current.
+ */
+export function pendingUpgradeFrom(sqlite: Sqlite): number | null {
+  const version = sqlite.pragma('user_version', { simple: true }) as number
+  if (version === 0) return hasBaselineSchema(sqlite) ? 1 : null
+  return version < LATEST_VERSION ? version : null
+}
 
 export function initDb(sqlite: import('better-sqlite3').Database): DB {
   let version = sqlite.pragma('user_version', { simple: true }) as number
 
-  if (version === 0) {
-    const schemaExists = sqlite
-      .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_log'`)
-      .get()
+  if (version > LATEST_VERSION) {
+    throw Object.assign(
+      new Error(`Database is at version ${version} but the application expects ${LATEST_VERSION}`),
+      { code: DATABASE_TOO_NEW }
+    )
+  }
 
-    if (schemaExists) {
-      // Database predates version tracking but already has the baseline schema.
+  if (version === 0) {
+    if (hasBaselineSchema(sqlite)) {
       sqlite.pragma('user_version = 1')
     } else {
       // Transactional: a power cut mid-bootstrap previously left the first table
@@ -196,6 +249,7 @@ export function initDb(sqlite: import('better-sqlite3').Database): DB {
     if (migration.version <= version) continue
     sqlite.transaction(() => {
       sqlite.exec(migration.sql)
+      migration.run?.(sqlite)
       sqlite.pragma(`user_version = ${migration.version}`)
     })()
     version = migration.version

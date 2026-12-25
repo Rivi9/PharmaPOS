@@ -1,55 +1,34 @@
 import { getDatabase } from '../database'
-import { localDateString, localDateOffset } from '../../../shared/dates'
+import { localDateString, localDateOffset, localDaysBetween } from '../../../shared/dates'
+import { rebuildProductSalesDaily } from './ledger'
 
 /**
  * Aggregates sales data for a specific date into product_sales_daily table.
  * This is the core analytics aggregation job that should run daily.
+ *
+ * Rebuilt from the sales ledger (./ledger.ts): local calendar date, net of VAT
+ * and of the sale discount, less the refunds paid that day.
  */
 export function aggregateDailySales(date?: string): { processed: number } {
   const db = getDatabase()
   const targetDate = date || localDateString()
 
-  // Delete existing aggregations for the date (idempotent)
-  db.prepare('DELETE FROM product_sales_daily WHERE date = ?').run(targetDate)
-
-  // Aggregate sales by product for the date
-  const stmt = db.prepare(`
-    INSERT INTO product_sales_daily (date, product_id, quantity_sold, revenue, cost, profit)
-    SELECT
-      date(s.created_at) as date,
-      si.product_id,
-      SUM(si.quantity) as quantity_sold,
-      -- Net of VAT, matching what createSale writes live. Prices are tax-inclusive,
-      -- so the gross line total is not revenue — the VAT portion is a liability.
-      ROUND(SUM(si.line_total - si.tax_amount), 2) as revenue,
-      ROUND(SUM(si.cost_price * si.quantity), 2) as cost,
-      ROUND(SUM((si.line_total - si.tax_amount) - (si.cost_price * si.quantity)), 2) as profit
-    FROM sale_items si
-    JOIN sales s ON si.sale_id = s.id
-    WHERE date(s.created_at) = ?
-      AND s.status = 'completed'
-    GROUP BY date(s.created_at), si.product_id
-  `)
-
-  const result = stmt.run(targetDate)
-  return { processed: result.changes }
+  // One transaction, so a reader never sees the day deleted but not yet rebuilt.
+  const processed = db.transaction(() =>
+    rebuildProductSalesDaily(db, { start: targetDate, end: targetDate })
+  )()
+  return { processed }
 }
 
 /**
  * Run aggregation for a date range (useful for backfilling or historical corrections)
  */
 export function aggregateDateRange(startDate: string, endDate: string): { daysProcessed: number } {
-  const start = new Date(startDate)
-  const end = new Date(endDate)
-  let daysProcessed = 0
-
-  for (let d = start; d <= end; d.setDate(d.getDate() + 1)) {
-    const dateStr = localDateString(d)
-    aggregateDailySales(dateStr)
-    daysProcessed++
-  }
-
-  return { daysProcessed }
+  // The whole range in one pass. A pass per day read the sales table once per
+  // day, and Analytics runs this for the past week every time it opens.
+  const db = getDatabase()
+  db.transaction(() => rebuildProductSalesDaily(db, { start: startDate, end: endDate }))()
+  return { daysProcessed: localDaysBetween(startDate, endDate).length }
 }
 
 /**
