@@ -50,9 +50,56 @@ const wordBoundaries = (expr: string): string =>
 const haystack = (a: string): string =>
   `(' ' || ${a}.name || ' ' || COALESCE(${a}.generic_name, '') || ' ' || COALESCE(${a}.sku, '') || ' ' || COALESCE(${a}.barcode, ''))`
 
-/** Sellable stock: positive, unexpired batches (matches deductStockFEFO). */
-export const SELLABLE_BATCH = `b.product_id = p.id AND b.quantity > 0
+/*
+ * What the till quotes for a product — stock, price and expiry — as SQL.
+ *
+ * Every till query (search, barcode, quick items), the price check in
+ * `createSale` and the FEFO deduction itself are built from these fragments, so
+ * the price on screen is always the price of the batch the unit really comes
+ * from. They were once copied into each query and drifted: the price skipped
+ * batches with no selling price of their own, so a product priced 100 with an
+ * unpriced batch first in line was charged at a later batch's 150.
+ *
+ * All use alias `b` for `stock_batches`; `productId` is the SQL expression the
+ * batch must belong to (a column such as `p.id`, or `?`).
+ */
+
+/** A batch FEFO may dispense from: in stock, and not past its expiry date. It still sells ON that date. */
+export const sellableBatch = (productId: string): string =>
+  `b.product_id = ${productId} AND b.quantity > 0
   AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))`
+
+/**
+ * First expiry first, undated stock last, then oldest received. `rowid` settles
+ * ties, so the batch quoted and the batch dispensed are the same one.
+ */
+export const FEFO_ORDER = `CASE WHEN b.expiry_date IS NULL OR b.expiry_date = '' THEN 1 ELSE 0 END,
+  b.expiry_date ASC, b.received_date ASC, b.rowid ASC`
+
+/** Units that can be sold. */
+export const sellableStockSql = (productId: string): string =>
+  `COALESCE((SELECT SUM(b.quantity) FROM stock_batches b WHERE ${sellableBatch(productId)}), 0)`
+
+/**
+ * The price charged: the first batch in line, or the product's own price when
+ * that batch has none set. Over alias `p` (products).
+ */
+export const TILL_PRICE_SQL = `COALESCE((
+    SELECT b.selling_price FROM stock_batches b
+    WHERE ${sellableBatch('p.id')}
+    ORDER BY ${FEFO_ORDER}
+    LIMIT 1
+  ), p.unit_price)`
+
+/**
+ * The soonest expiry among batches that can still be sold, over alias `p`.
+ * Expired leftovers are not counted: they announced good stock as EXPIRED and
+ * hid the real "expires in N days".
+ */
+export const NEAREST_EXPIRY_SQL = `(
+    SELECT MIN(b.expiry_date) FROM stock_batches b
+    WHERE ${sellableBatch('p.id')} AND b.expiry_date <> ''
+  )`
 
 interface Parsed {
   raw: string
@@ -178,9 +225,7 @@ export function productSearchQuery(
       SELECT
         pool.id,
         pool.search_rank,
-        COALESCE((SELECT SUM(b.quantity) FROM stock_batches b
-                  WHERE b.product_id = pool.id AND b.quantity > 0
-                    AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))), 0) AS total_stock
+        ${sellableStockSql('pool.id')} AS total_stock
       FROM pool
     ),
     picked AS (
@@ -193,19 +238,8 @@ export function productSearchQuery(
       p.*,
       m.search_rank,
       m.total_stock,
-      COALESCE((
-        SELECT b.selling_price FROM stock_batches b
-        WHERE ${SELLABLE_BATCH} AND b.selling_price IS NOT NULL
-        ORDER BY
-          CASE WHEN b.expiry_date IS NULL OR b.expiry_date = '' THEN 1 ELSE 0 END,
-          b.expiry_date ASC, b.received_date ASC
-        LIMIT 1
-      ), p.unit_price) as batch_unit_price,
-      (
-        SELECT MIN(b.expiry_date) FROM stock_batches b
-        WHERE b.product_id = p.id AND b.quantity > 0
-          AND b.expiry_date IS NOT NULL AND b.expiry_date <> ''
-      ) as nearest_expiry
+      ${TILL_PRICE_SQL} AS batch_unit_price,
+      ${NEAREST_EXPIRY_SQL} AS nearest_expiry
     FROM picked m
     JOIN products p ON p.id = m.id
     ORDER BY m.search_rank ASC, (m.total_stock > 0) DESC, length(p.name) ASC, p.name ASC

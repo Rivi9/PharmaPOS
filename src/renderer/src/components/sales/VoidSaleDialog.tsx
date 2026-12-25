@@ -26,8 +26,8 @@ interface VoidSaleDialogProps {
 
 /**
  * Void a mis-rung sale. The main process requires a reason (it goes on the sale
- * and into the audit log) and refuses anything but an untouched sale from today;
- * the detail panel only offers this when those hold.
+ * and into the audit log) and refuses anything but an untouched sale from today
+ * whose shift is still open; the detail panel only offers this when those hold.
  */
 export function VoidSaleDialog({
   open,
@@ -73,8 +73,9 @@ export function VoidSaleDialog({
         <DialogHeader>
           <DialogTitle className="text-xl">Void {receiptNumber}?</DialogTitle>
           <DialogDescription className="text-base">
-            The whole sale is cancelled: every item goes back into stock, and the {totalLabel} comes
-            off today&apos;s takings and the drawer. This cannot be undone.
+            The whole sale is cancelled: every item goes back into stock, and {totalLabel} comes off
+            the takings of the shift that rang it up. Any cash given back must come from that
+            shift&apos;s drawer. This cannot be undone.
           </DialogDescription>
         </DialogHeader>
         <form

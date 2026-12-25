@@ -3,39 +3,22 @@ import { getDb } from '../db/index'
 import { getDatabase } from './database'
 import { sales, saleItems, products, customers } from '../db/schema'
 import type { Sale, SaleItem, SaleRefund } from '../db/schema'
-import { round2, basketLineTax } from '../../shared/money'
+import { round2 } from '../../shared/money'
 import { localDateString } from '../../shared/dates'
+import { FEFO_ORDER, sellableBatch } from '../../shared/product-search'
 import { logAudit } from './audit'
 import { normalisePhone, findCheckoutCustomer, linkEarlierSales } from './customers'
 import { planCheckoutCustomer } from '../../shared/customers'
 import { saleLineAmounts, refundLineAmounts } from './analytics/ledger'
 import { quoteRefund, voidBlockReason, voidCheck } from './sales-history'
+import { checkSale, type SaleRequest } from './sale-check'
 
 // Re-export types that may be consumed by other modules
 export type { Sale, SaleItem, SaleRefund }
 
-interface SaleItemInput {
-  product_id: string
-  product_name: string
-  quantity: number
-  unit_price: number
-  line_total: number
-}
-
-interface SaleData {
+interface SaleData extends SaleRequest {
   shift_id: string
   user_id: string
-  items: SaleItemInput[]
-  subtotal: number
-  discount_amount: number
-  discount_type: 'percentage' | 'fixed' | null
-  discount_value: number
-  tax_amount: number
-  total: number
-  payment_method: 'cash' | 'card' | 'mixed'
-  cash_received: number
-  card_received: number
-  change_given: number
   customer_name?: string
   customer_phone?: string
 }
@@ -77,34 +60,27 @@ function generateReceiptNumber(): string {
   return `R-${currentYear}-${nextNumber.toString().padStart(6, '0')}`
 }
 
-/** The catalogue's name for a product right now, for snapshotting onto a sale. */
-function productNameAtSale(productId: string): string | null {
-  const row = getDatabase().prepare('SELECT name FROM products WHERE id = ?').get(productId) as
-    | { name: string }
-    | undefined
-  return row?.name ?? null
-}
-
 /**
  * Deduct stock using FEFO (First Expiry First Out) strategy.
  * Called inside a transaction so raw SQL is intentional.
  */
-function deductStockFEFO(productId: string, quantityNeeded: number): BatchDeduction[] {
+function deductStockFEFO(
+  productId: string,
+  productName: string,
+  quantityNeeded: number
+): BatchDeduction[] {
   const db = getDatabase()
 
   const batches = db
     .prepare(
       `
-    SELECT id, quantity, expiry_date, cost_price, selling_price
-    FROM stock_batches
-    WHERE product_id = ? AND quantity > 0
-      -- Expired stock must never be dispensed. FEFO orders by expiry ascending,
-      -- so without this filter an expired batch was preferentially sold first.
-      AND (expiry_date IS NULL OR expiry_date = '' OR expiry_date >= date('now','localtime'))
-    ORDER BY
-      CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN 1 ELSE 0 END,
-      expiry_date ASC,
-      received_date ASC
+    SELECT b.id, b.quantity, b.expiry_date, b.cost_price, b.selling_price
+    FROM stock_batches b
+    -- Expired stock must never be dispensed. FEFO orders by expiry ascending,
+    -- so without this filter an expired batch was preferentially sold first.
+    -- The rule and the order are the ones the till's price is quoted with.
+    WHERE ${sellableBatch('?')}
+    ORDER BY ${FEFO_ORDER}
   `
     )
     .all(productId) as {
@@ -133,7 +109,7 @@ function deductStockFEFO(productId: string, quantityNeeded: number): BatchDeduct
 
   if (remaining > 0) {
     throw new Error(
-      `Insufficient sellable stock for product ${productId}. Need ${quantityNeeded}, available ${quantityNeeded - remaining} (expired batches are excluded)`
+      `Insufficient sellable stock of ${productName}: ${quantityNeeded} needed, ${quantityNeeded - remaining} available (expired batches are excluded)`
     )
   }
 
@@ -156,6 +132,8 @@ function deductStockFEFO(productId: string, quantityNeeded: number): BatchDeduct
  * FIX 2: Calculates per-item tax amount.
  * FIX 3: Uses ON CONFLICT upsert for product_sales_daily.
  * FIX 4: No longer updates shifts.expected_cash (computed at shift-end).
+ *
+ * Every amount stored comes from `checkSale`, never from the renderer.
  */
 export function createSale(
   saleData: SaleData,
@@ -184,6 +162,10 @@ export function createSale(
   }
 
   return db.transaction(() => {
+    // Refuses anything that does not add up or no longer matches the catalogue.
+    // Inside the transaction, so what was checked is what is sold.
+    const checked = checkSale(db, saleData)
+
     const saleId = crypto.randomUUID()
     const receiptNumber = generateReceiptNumber()
     const createdAt = new Date()
@@ -270,16 +252,18 @@ export function createSale(
         shiftId: saleData.shift_id,
         userId: saleData.user_id,
         customerId,
-        subtotal: saleData.subtotal,
-        taxAmount: saleData.tax_amount,
-        discountAmount: saleData.discount_amount,
+        subtotal: checked.subtotal,
+        // The sum of the line VAT, so the two can never disagree and a VAT
+        // return can be built from either.
+        taxAmount: checked.tax_amount,
+        discountAmount: checked.discount_amount,
         discountType: saleData.discount_type,
         discountValue: saleData.discount_value,
-        total: saleData.total,
+        total: checked.total,
         paymentMethod: saleData.payment_method,
-        cashReceived: saleData.cash_received,
-        cardReceived: saleData.card_received,
-        changeGiven: saleData.change_given,
+        cashReceived: checked.cash_received,
+        cardReceived: checked.card_received,
+        changeGiven: checked.change_given,
         status: 'completed',
         // What was typed, which is what the receipt prints — even when it differs
         // from the name on file, which is deliberately left alone.
@@ -289,42 +273,15 @@ export function createSale(
       })
       .run()
 
-    // One global VAT rate, read server-side so the renderer cannot disagree with it.
-    const vatRate =
-      parseFloat(
-        (
-          db.prepare('SELECT value FROM settings WHERE key = ?').get('vat_rate') as
-            | { value: string }
-            | undefined
-        )?.value ?? '0'
-      ) || 0
-    let lineTaxTotal = 0
-
-    // The sale-level discount is split across the lines before any VAT is
-    // extracted (the cart does the same, through the same function). VAT is due
-    // on what the customer actually paid: extracting it from the pre-discount
-    // line totals stored 152.54 of VAT on a Rs. 1000 basket sold for 900 at 18%
-    // — 15.25 more than was collected — and booked the discount as revenue.
-    const basket = basketLineTax(
-      saleData.items.map((i) => i.line_total),
-      saleData.discount_amount,
-      vatRate
-    )
-
     // Insert sale items with per-item tax
-    for (const [index, item] of saleData.items.entries()) {
+    for (const line of checked.lines) {
       const itemId = crypto.randomUUID()
-      const batches = deductStockFEFO(item.product_id, item.quantity)
+      const batches = deductStockFEFO(line.product_id, line.product_name, line.quantity)
 
-      // Get product for cost_price and tax info
       const product = drizzleDb
-        .select({
-          costPrice: products.costPrice,
-          taxRate: products.taxRate,
-          isTaxInclusive: products.isTaxInclusive
-        })
+        .select({ costPrice: products.costPrice })
         .from(products)
-        .where(eq(products.id, item.product_id))
+        .where(eq(products.id, line.product_id))
         .get()
 
       // Cost comes from the batches actually dispensed, weighted by quantity.
@@ -346,42 +303,36 @@ export function createSale(
              WHERE product_id = ? AND cost_price > 0
              ORDER BY received_date DESC, created_at DESC LIMIT 1`
           )
-          .get(item.product_id) as { cost_price: number } | undefined
+          .get(line.product_id) as { cost_price: number } | undefined
       )?.cost_price
       const knownCost = lastBatchCost ?? product?.costPrice ?? 0
       for (const b of batches) if (!(b.cost_price > 0)) b.cost_price = knownCost
       const batchCostTotal = batches.reduce((sum, b) => sum + b.cost_price * b.quantity, 0)
       const batchQty = batches.reduce((sum, b) => sum + b.quantity, 0)
       const costPrice = batchQty > 0 ? round2(batchCostTotal / batchQty) : knownCost
-      // Single global rate, extracted from the tax-inclusive line total. The old
-      // code used a per-product rate here while the cart used the global rate and
-      // ADDED it, so sales.tax_amount and SUM(sale_items.tax_amount) never agreed
-      // — a VAT return built from line items reported zero on VAT-charged sales.
-      const taxRate = vatRate
-      const lineDiscount = basket.discounts[index]
-      const taxAmount = basket.taxes[index]
-      lineTaxTotal = round2(lineTaxTotal + taxAmount)
 
       drizzleDb
         .insert(saleItems)
         .values({
           id: itemId,
           saleId,
-          productId: item.product_id,
+          productId: line.product_id,
           batchId: batches[0].batch_id,
-          // Snapshot the name as dispensed (M9). Read from `products` rather than
-          // trusting the renderer's copy, so it is what the catalogue actually
-          // said at the moment of sale.
-          productName: productNameAtSale(item.product_id) ?? item.product_name,
-          quantity: item.quantity,
-          unitPrice: item.unit_price,
+          // Snapshot the name as dispensed (M9): what the catalogue said at the
+          // moment of sale, not the renderer's copy.
+          productName: line.product_name,
+          quantity: line.quantity,
+          unitPrice: line.unit_price,
           costPrice,
-          taxRate,
-          taxAmount,
+          // The single global rate, extracted from the tax-inclusive line total.
+          // A per-product rate here once disagreed with the cart's global one, so
+          // a VAT return built from line items reported zero on VAT-charged sales.
+          taxRate: checked.vat_rate,
+          taxAmount: line.tax_amount,
           // This line's share of the sale-level discount; line_total stays the
           // pre-discount amount the receipt prints against the line.
-          discountAmount: lineDiscount,
-          lineTotal: item.line_total,
+          discountAmount: line.discount_amount,
+          lineTotal: line.line_total,
           createdAt: now
         })
         .run()
@@ -400,14 +351,14 @@ export function createSale(
           saleId,
           itemId,
           batch.batch_id,
-          item.product_id,
+          line.product_id,
           batch.quantity,
           batch.cost_price,
           // The price actually charged. The cart is quoted the price of the batch
           // FEFO picks first, so for a single-batch line these agree; when a line
           // spans batches the customer is charged the quoted price throughout and
           // that is what gets recorded.
-          item.unit_price,
+          line.unit_price,
           now
         )
       }
@@ -423,10 +374,10 @@ export function createSale(
         cost,
         profit
       } = saleLineAmounts({
-        quantity: item.quantity,
-        line_total: item.line_total,
-        discount_amount: lineDiscount,
-        tax_amount: taxAmount,
+        quantity: line.quantity,
+        line_total: line.line_total,
+        discount_amount: line.discount_amount,
+        tax_amount: line.tax_amount,
         cost_price: costPrice
       })
 
@@ -440,12 +391,8 @@ export function createSale(
           cost = cost + excluded.cost,
           profit = profit + excluded.profit
       `
-      ).run(today, item.product_id, item.quantity, netRevenue, cost, profit)
+      ).run(today, line.product_id, line.quantity, netRevenue, cost, profit)
     }
-
-    // The header VAT is the sum of the line VAT, so the two can never disagree
-    // and a VAT return can be built from either.
-    db.prepare('UPDATE sales SET tax_amount = ? WHERE id = ?').run(lineTaxTotal, saleId)
 
     // FIX 4: REMOVED — do NOT update shifts.expected_cash here
     // expected_cash is computed at shift-end from actual sales
@@ -463,9 +410,9 @@ export function createSale(
       details: {
         receipt_number: receiptNumber,
         shift_id: saleData.shift_id,
-        total: saleData.total,
+        total: checked.total,
         payment_method: saleData.payment_method,
-        items: saleData.items.length
+        items: checked.lines.length
       }
     })
 
@@ -545,8 +492,9 @@ export function voidSale(saleId: string, userId: string, reason: string): void {
     // partly refunded sale stays 'completed', but its refunds have already paid
     // cash out, restocked units and reversed part of the rollup — voiding it as
     // well would do all three a second time for those units. And only today's
-    // sales: an older one belongs to a day already reported and a drawer
-    // already counted, so it is refunded from today's drawer instead.
+    // sales, from a shift that is still open: any other belongs to a day already
+    // reported or a drawer already counted, so it is refunded from the open
+    // drawer instead.
     const blocked = voidBlockReason(voidCheck(raw, saleId)!)
     if (blocked) throw new Error(blocked)
 
@@ -871,6 +819,8 @@ export function getTodaySalesTotal(shiftId: string): number {
 }
 
 interface RefundItemInput {
+  /** The sale line being returned; see RefundRequestLine. */
+  sale_item_id?: string
   product_id: string
   product_name: string
   quantity: number
@@ -935,7 +885,21 @@ export function createRefund(
         refundId,
         saleId,
         userId,
-        JSON.stringify(items),
+        // The lines as resolved and priced here, each naming its sale line, so
+        // later refunds and the detail view know which one these units left.
+        JSON.stringify(
+          quote.lines.map((l) => {
+            const soldLine = sold.find((s) => s.id === l.sale_item_id)!
+            return {
+              sale_item_id: l.sale_item_id,
+              product_id: l.product_id,
+              product_name: soldLine.product_name,
+              quantity: l.quantity,
+              unit_price: soldLine.unit_price,
+              line_total: l.gross
+            }
+          })
+        ),
         refundAmount,
         taxRefunded,
         cashRefunded,
@@ -949,8 +913,8 @@ export function createRefund(
     const saleDate = localDateString(new Date(sale.created_at))
 
     const returnedSoFar = new Map(alreadyRefunded)
-    for (const item of items) {
-      const soldLine = sold.find((s) => s.product_id === item.product_id)!
+    for (const item of quote.lines) {
+      const soldLine = sold.find((s) => s.id === item.sale_item_id)!
 
       if (restock) {
         // Back into the batches it came from, so expiry tracking stays truthful.
@@ -961,11 +925,11 @@ export function createRefund(
         // drew from (R2): see lineBatches.
         returnToBatches(
           lineBatches(soldLine.id, soldLine.batch_id, soldLine.quantity),
-          returnedSoFar.get(item.product_id) ?? 0,
+          returnedSoFar.get(soldLine.id) ?? 0,
           item.quantity
         )
       }
-      returnedSoFar.set(item.product_id, (returnedSoFar.get(item.product_id) ?? 0) + item.quantity)
+      returnedSoFar.set(soldLine.id, (returnedSoFar.get(soldLine.id) ?? 0) + item.quantity)
 
       // Reverse the daily rollup so reports stop counting refunded revenue.
       const back = refundLineAmounts(soldLine, item.quantity)
