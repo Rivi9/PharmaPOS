@@ -64,14 +64,21 @@ export function isolatedEnv(userDataDir: string): Record<string, string> {
 }
 
 /**
+ * An empty profile folder, by its real path. The temp folder is a link on macOS
+ * and can be a short 8.3 name on Windows, while the app always sees the real one.
+ */
+export function newProfileDir(): string {
+  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'pharmapos-e2e-'))
+}
+
+/**
  * Launch the app fully isolated: its own userData directory AND its own database
  * file, so a test can never touch the operator's real pharmacy data. Each call
  * starts from a blank slate, which means the first screen is the setup wizard —
  * unless it is given the profile of an earlier run.
  */
 export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedApp> {
-  const userDataDir =
-    options.userDataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'pharmapos-e2e-'))
+  const userDataDir = options.userDataDir ?? newProfileDir()
   const env = { ...isolatedEnv(userDataDir), ...options.env }
   const dbPath = env.TEST_DB_PATH
 

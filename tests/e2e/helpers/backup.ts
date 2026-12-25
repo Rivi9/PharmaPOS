@@ -2,7 +2,6 @@ import { spawn } from 'child_process'
 import fs from 'fs'
 import { createRequire } from 'module'
 import { DatabaseSync } from 'node:sqlite'
-import os from 'os'
 import path from 'path'
 import { readArchiveEntry, writeArchive } from '../../../src/main/services/backup/archive'
 import { decryptData, encryptData } from '../../../src/main/services/backup/encryption'
@@ -10,6 +9,7 @@ import {
   electronBinary,
   isolatedEnv,
   launchApp,
+  newProfileDir,
   PROJECT_ROOT,
   type LaunchedApp,
   type LaunchOptions
@@ -37,8 +37,7 @@ export function stubEntries(userDataDir: string): StubEntry[] {
 
 /** `launchApp` with `app.relaunch()` recorded instead of done. */
 export async function launchStubbed(options: LaunchOptions = {}): Promise<LaunchedApp> {
-  const userDataDir =
-    options.userDataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'pharmapos-e2e-'))
+  const userDataDir = options.userDataDir ?? newProfileDir()
   fs.rmSync(stubLog(userDataDir), { force: true })
   const ctx = await launchApp({
     ...options,
