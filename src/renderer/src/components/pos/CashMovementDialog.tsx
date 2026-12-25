@@ -102,7 +102,7 @@ export function CashMovementDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 gap-6 overflow-y-auto overscroll-contain p-6 md:grid-cols-2">
+        <div className="grid min-h-0 flex-1 gap-6 overflow-y-auto overscroll-contain px-6 py-4 md:grid-cols-2">
           <div className="space-y-5">
             <div className="grid grid-cols-2 gap-3" role="group" aria-label="Movement type">
               <Button
