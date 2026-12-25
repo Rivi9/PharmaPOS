@@ -541,9 +541,13 @@ test.describe('a window that cannot answer', () => {
     const visibleText = (): Promise<string> =>
       ctx.app.evaluate(({ BrowserWindow }) => {
         const { webContents } = BrowserWindow.getAllWindows()[0]
-        return webContents.isCrashed()
-          ? 'crashed'
-          : webContents.executeJavaScript('document.body.innerText')
+        if (webContents.isCrashed()) return 'crashed'
+        // A page asked in the moment it dies never answers, and one unanswered
+        // question would hold up the poll for good. Windows takes longer to die.
+        return Promise.race([
+          webContents.executeJavaScript('document.body.innerText') as Promise<string>,
+          new Promise<string>((resolve) => setTimeout(() => resolve('no answer'), 1_000))
+        ])
       })
 
     await crash()
