@@ -60,7 +60,7 @@ export function InventoryDataTable<T>({
                 <TableHead
                   key={header.id}
                   className={cn(
-                    'px-4 text-sm font-semibold text-muted-foreground',
+                    'px-4 text-sm font-semibold text-muted-foreground max-xl:px-2.5',
                     columnClass(header.column.columnDef.meta)
                   )}
                 >
@@ -107,7 +107,7 @@ export function InventoryDataTable<T>({
                 {row.getVisibleCells().map((cell) => (
                   <TableCell
                     key={cell.id}
-                    className={cn('px-4', columnClass(cell.column.columnDef.meta))}
+                    className={cn('px-4 max-xl:px-2.5', columnClass(cell.column.columnDef.meta))}
                   >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
                   </TableCell>

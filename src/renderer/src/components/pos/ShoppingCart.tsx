@@ -54,8 +54,8 @@ export function ShoppingCart({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border bg-card shadow-xs">
-      <div className="flex items-center justify-between border-b px-5 py-3">
-        <h2 className="text-lg font-semibold">Cart</h2>
+      <div className="flex items-center justify-between border-b px-5 py-1.5">
+        <h2 className="text-lg leading-7 font-semibold">Cart</h2>
         {hasItems && (
           <Badge variant="secondary" className="text-sm">
             {items.length} line{items.length === 1 ? '' : 's'} · {unitCount} item
@@ -70,7 +70,12 @@ export function ShoppingCart({
       </div>
 
       {/* Cart Items List */}
-      <ScrollArea className="min-h-0 flex-1">
+      {/* Radix wraps the content in a `display: table` box, which grows to fit its
+          widest line instead of wrapping it and pushed the buttons off the cart. */}
+      <ScrollArea
+        data-testid="cart-lines"
+        className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]>div]:block!"
+      >
         {items.length === 0 ? (
           <Empty className="h-full min-h-64">
             <EmptyHeader>
@@ -82,7 +87,7 @@ export function ShoppingCart({
             </EmptyHeader>
           </Empty>
         ) : (
-          <div className="px-5">
+          <div className="@container px-5">
             {items.map((item, index) => (
               <CartItem
                 key={item.product.id}
@@ -97,15 +102,17 @@ export function ShoppingCart({
       </ScrollArea>
 
       {/* Cart Footer - Totals & Actions */}
-      <div className="space-y-4 border-t bg-muted/30 px-5 py-4">
-        {/* Totals */}
-        <CartTotals
-          subtotal={subtotal}
-          discountAmount={discountAmount}
-          taxAmount={taxAmount}
-          total={total}
-          vatRate={vatRate}
-        />
+      <div className="space-y-2 border-t bg-muted/30 px-5 py-2">
+        {/* Totals, closed up on a short screen so the list keeps four lines. */}
+        <div className="[@media(max-height:800px)]:[&_[data-slot=separator]]:my-1 [@media(max-height:800px)]:[&_span]:leading-6 [@media(max-height:800px)]:[&>div]:space-y-0">
+          <CartTotals
+            subtotal={subtotal}
+            discountAmount={discountAmount}
+            taxAmount={taxAmount}
+            total={total}
+            vatRate={vatRate}
+          />
+        </div>
 
         {/* Actions */}
         <CartActions

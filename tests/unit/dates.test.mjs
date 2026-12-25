@@ -146,6 +146,11 @@ check(
   ['', '', '']
 )
 check('not a date: left as it is', formatDisplayDateTime('unknown'), 'unknown')
+check(
+  'with seconds, for the audit log',
+  formatDisplayDateTime(new Date(2026, 11, 24, 0, 5, 9), { seconds: true }),
+  '24 Dec 2026, 12:05:09 AM'
+)
 check('an invalid Date', formatDisplayDateTime(new Date(NaN)), '')
 
 console.log('\nStored timestamps are UTC unless they say otherwise')

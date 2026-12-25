@@ -8,6 +8,7 @@ import type { BackupFile } from './services/backup/database-backup'
 import { logError, logInfo } from './services/logging/logger'
 import { setupFlagExists } from './services/setup/first-run'
 import { confirmClose, runShutdownCleanup } from './shutdown'
+import { formatDisplayDateTime } from '../shared/dates'
 import { DATABASE_LOST, classifyStartupError, startupMessage } from './startup-problem'
 
 /** Open the database for a normal launch. Throws when the app cannot start with it. */
@@ -65,7 +66,7 @@ export async function handleStartupFailure(error: unknown): Promise<void> {
     const lines = [detail]
     if (backup) {
       lines.push(
-        `The latest good backup is from ${new Date(backup.timestamp).toLocaleString()}. Restoring it brings everything back as it was then. Anything entered later has to be entered again. The damaged database is kept.`
+        `The latest good backup is from ${formatDisplayDateTime(backup.timestamp)}. Restoring it brings everything back as it was then. Anything entered later has to be entered again. The damaged database is kept.`
       )
     } else if (problem === 'damaged') {
       lines.push('No backup on this computer could be opened. Contact support before going on.')

@@ -29,18 +29,14 @@ import {
 import { SearchInput } from '@renderer/components/common/search-input'
 import { DateRangeFilter } from '@renderer/components/audit/DateRangeFilter'
 import { SaleDetailSheet } from '@renderer/components/sales/SaleDetailSheet'
-import {
-  PAYMENT_LABELS,
-  STATUS_LABELS,
-  formatDateTime
-} from '@renderer/components/sales/sale-format'
+import { PAYMENT_LABELS, STATUS_LABELS } from '@renderer/components/sales/sale-format'
 import { SaleStatusBadge } from '@renderer/components/sales/SaleStatusBadge'
 import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import { ipcErrorMessage } from '@renderer/lib/ipc-error'
 import { cn } from '@renderer/lib/utils'
-import { localDateString } from '../../../shared/dates'
+import { formatDisplayDateTime, localDateString } from '../../../shared/dates'
 import {
   SALE_LIST_STATUSES,
   type SaleDetail,
@@ -149,7 +145,7 @@ export function SalesPage(): React.JSX.Element {
   const hasFilters = Boolean(debouncedSearch || dateRange?.from || status)
 
   return (
-    <div className="flex h-full flex-col gap-4 bg-canvas p-6">
+    <div className="flex h-full flex-col gap-4 bg-canvas p-4 xl:p-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold">Sales</h1>
@@ -222,7 +218,7 @@ export function SalesPage(): React.JSX.Element {
             </EmptyHeader>
           </Empty>
         ) : (
-          <Table className={cn(isLoading && 'opacity-60')}>
+          <Table className={cn('max-xl:[&_td]:px-2 max-xl:[&_th]:px-2', isLoading && 'opacity-60')}>
             <TableHeader className="sticky top-0 z-10 bg-card shadow-[inset_0_-1px_0_var(--border)]">
               <TableRow className="hover:bg-transparent">
                 <TableHead className="pl-4 text-muted-foreground">Receipt</TableHead>
@@ -252,11 +248,21 @@ export function SalesPage(): React.JSX.Element {
                   <TableCell className="pl-4 font-medium tabular-nums">
                     {row.receipt_number}
                   </TableCell>
+                  {/* Date over time where the table is narrow, so Status stays on screen. */}
                   <TableCell className="text-muted-foreground tabular-nums">
-                    {formatDateTime(row.created_at)}
+                    {formatDisplayDateTime(row.created_at)
+                      .split(', ')
+                      .map((part, i) => (
+                        <span key={i} className="block xl:inline">
+                          {i > 0 && <span className="hidden xl:inline">, </span>}
+                          {part}
+                        </span>
+                      ))}
                   </TableCell>
-                  <TableCell className="max-w-40 truncate">{row.cashier_name ?? '—'}</TableCell>
-                  <TableCell className="max-w-56">
+                  <TableCell className="max-w-28 truncate xl:max-w-40">
+                    {row.cashier_name ?? '—'}
+                  </TableCell>
+                  <TableCell className="max-w-36 xl:max-w-56">
                     {row.customer_name || row.customer_phone ? (
                       <>
                         <p className="truncate">{row.customer_name ?? row.customer_phone}</p>

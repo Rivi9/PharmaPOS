@@ -630,7 +630,7 @@ export function InventoryPage(): React.JSX.Element {
   const countText = 'whitespace-nowrap text-sm text-muted-foreground tabular-nums'
 
   return (
-    <div className="flex h-full flex-col gap-4 bg-canvas p-6">
+    <div className="flex h-full flex-col gap-4 bg-canvas p-4 xl:p-6">
       <div>
         <h1 className="text-2xl font-semibold">Inventory Management</h1>
         <p className="text-base text-muted-foreground">

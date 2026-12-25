@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { launchApp, ipc, ipcError, type LaunchedApp } from './helpers/app'
-import { ADMIN, completeSetup, login } from './helpers/flows'
+import { ADMIN, completeSetup, login, startShift } from './helpers/flows'
 import { query, seedUser } from './helpers/seed'
 
 let ctx: LaunchedApp
@@ -179,6 +179,41 @@ test.describe('closing a shift somebody else left open', () => {
     expect(auditRows('USER_LOGOUT')).toHaveLength(0)
 
     expect(await ipc(ctx.page, `window.electron.shifts.listOpen()`)).toEqual([])
+  })
+
+  test('it is closed from the Users page', async () => {
+    const { page } = ctx
+    await cashierLeavesShiftOpen()
+    await signInAs(MANAGER)
+    await page.reload()
+    await startShift(page)
+    await page.locator('aside').getByRole('button', { name: 'Users' }).click()
+    const card = page.getByRole('region', { name: 'Shifts still open' })
+    // Only the cashier's: the manager's own is closed from End Shift.
+    await expect(card.getByRole('listitem')).toHaveCount(1)
+    await expect(card).toContainText(CASHIER.fullName)
+    await expect(card).toContainText('Rs. 800.00')
+
+    await card.getByRole('button', { name: 'Close shift' }).click()
+    const dialog = page.getByRole('dialog')
+    const close = dialog.getByRole('button', { name: 'Close shift' })
+    await close.click()
+    await expect(dialog.getByText('Enter the cash counted in the drawer')).toBeVisible()
+    await dialog.getByLabel('Cash counted').fill('750')
+    await close.click()
+    await expect(dialog.getByText('Enter the reason for closing this shift')).toBeVisible()
+    await dialog.getByLabel('Reason').fill('Went home sick')
+    await close.click()
+
+    await expect(page.getByText('The drawer is Rs. 50.00 short.')).toBeVisible()
+    await expect(card).toHaveCount(0)
+    const [ended] = auditRows('SHIFT_ENDED')
+    expect(JSON.parse(ended.details)).toMatchObject({
+      shift_user_name: CASHIER.fullName,
+      cash_difference: -50,
+      notes: 'Went home sick'
+    })
+    expect(query(ctx.dbPath, "SELECT id FROM shifts WHERE status = 'active'")).toHaveLength(1)
   })
 
   test('it needs a reason and a valid count, and leaves the shift open without them', async () => {

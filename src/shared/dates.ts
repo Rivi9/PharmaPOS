@@ -91,14 +91,18 @@ export function formatDisplayDate(value: string | Date | null | undefined): stri
  * Same inputs as `formatDisplayDate`. A bare `YYYY-MM-DD` has no time to show, so
  * it prints as the date alone, not as "12:00 AM".
  */
-export function formatDisplayDateTime(value: string | Date | null | undefined): string {
+export function formatDisplayDateTime(
+  value: string | Date | null | undefined,
+  options: { seconds?: boolean } = {}
+): string {
   const day = formatDisplayDate(value)
   const date = value instanceof Date ? value : parseStoredDate(value)
   if (!date || Number.isNaN(date.getTime())) return day
   if (typeof value === 'string' && value.trim().length === 10) return day
   const hours = date.getHours()
   const minutes = String(date.getMinutes()).padStart(2, '0')
-  return `${day}, ${hours % 12 || 12}:${minutes} ${hours < 12 ? 'AM' : 'PM'}`
+  const seconds = options.seconds ? `:${String(date.getSeconds()).padStart(2, '0')}` : ''
+  return `${day}, ${hours % 12 || 12}:${minutes}${seconds} ${hours < 12 ? 'AM' : 'PM'}`
 }
 
 /** Every local date from `start` to `end`, both included. */

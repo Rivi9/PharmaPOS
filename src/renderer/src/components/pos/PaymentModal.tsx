@@ -37,6 +37,7 @@ import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { calculateChange, formatCurrency } from '@renderer/lib/calculations'
 import { usePermission } from '@renderer/hooks/usePermission'
+import { formatDisplayDate } from '../../../../shared/dates'
 import { isAtLeast } from '../../../../shared/money'
 import { isTenderTooHigh } from '../../../../shared/sale-totals'
 import {
@@ -586,7 +587,7 @@ export function PaymentModal({ open, onClose, onComplete }: PaymentModalProps): 
                     <div key={sale.id} className="px-3 py-2">
                       <div className="flex justify-between text-sm">
                         <span className="text-muted-foreground">
-                          {new Date(sale.createdAt).toLocaleDateString()}
+                          {formatDisplayDate(sale.createdAt)}
                         </span>
                         <span className="font-medium tabular-nums">
                           {formatCurrency(sale.total, currencySymbol)}

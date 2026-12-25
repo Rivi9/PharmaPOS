@@ -60,9 +60,28 @@ localStorage (`hooks/useTheme.ts`), applied before first paint in `main.tsx`.
   text field and the dialog also has a numpad, focus the dialog itself in
   `onOpenAutoFocus` — the numpad ignores keys while a text field has focus.
 - Dates are local `YYYY-MM-DD` strings via `src/shared/dates.ts`; never
-  `toISOString().split('T')[0]` (that is the UTC date).
+  `toISOString().split('T')[0]` (that is the UTC date). Show them with
+  `formatDisplayDate` / `formatDisplayDateTime` (24 Dec 2026, 11:59 PM), never
+  `toLocaleDateString()`, which prints 12/24/2026 on a US-English Windows.
+- A dialog that holds typed text takes `keepOpenOnOutsideClick`; X, Cancel and
+  Escape still close it.
+- Design for 1366×700 and 1024×700 (a 768px till less the taskbar).
+  `tests/e2e/screen-layout.spec.ts` checks both.
 - Visible labels, button names and ids are used by `tests/e2e` and the
   `run-pharmapos` driver — grep both before renaming one.
+
+## Scanning
+
+A scanner is a keyboard: the code arrives as fast key presses wherever the focus
+is, then Enter. `lib/scan-detector.ts` tells it from typing by the timing.
+
+- The till listens for the whole page (`hooks/useBarcodeScanner.ts`), so a scan
+  works after a tap anywhere. A scan while a dialog is open is ignored with a beep.
+- A scan only ever adds an exact barcode or SKU. Typed text may match in part.
+- Numpads and the PIN pad take back the first digits of a scan. A new key handler
+  on `window` needs the same care.
+- In tests use `scanBarcode()` and do not focus the scan box first: focus left
+  somewhere else is the case that breaks.
 
 ## Product search
 

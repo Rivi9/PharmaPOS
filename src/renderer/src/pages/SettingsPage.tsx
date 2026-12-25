@@ -89,6 +89,7 @@ import {
   CheckCircle2,
   AlertCircle
 } from 'lucide-react'
+import { formatDisplayDateTime } from '../../../shared/dates'
 
 interface LocalBackup {
   path: string
@@ -970,7 +971,7 @@ export function SettingsPage(): React.JSX.Element {
                             {backup.path.split(/[\\/]/).pop()}
                           </ItemTitle>
                           <ItemDescription className="text-sm">
-                            {new Date(backup.timestamp).toLocaleString()} •{' '}
+                            {formatDisplayDateTime(backup.timestamp)} •{' '}
                             {(backup.size / 1024 / 1024).toFixed(2)} MB
                             {!backup.valid && (
                               <span className="text-destructive">
@@ -1040,13 +1041,13 @@ export function SettingsPage(): React.JSX.Element {
                     </FieldLabel>
                     {schedulerStatus.running && schedulerStatus.nextRun && (
                       <FieldDescription>
-                        Next backup: {new Date(schedulerStatus.nextRun).toLocaleString()}
+                        Next backup: {formatDisplayDateTime(schedulerStatus.nextRun)}
                       </FieldDescription>
                     )}
                     <FieldDescription>
                       Last backup:{' '}
                       {schedulerStatus.lastBackup
-                        ? new Date(schedulerStatus.lastBackup).toLocaleString()
+                        ? formatDisplayDateTime(schedulerStatus.lastBackup)
                         : 'never'}
                     </FieldDescription>
                   </FieldContent>

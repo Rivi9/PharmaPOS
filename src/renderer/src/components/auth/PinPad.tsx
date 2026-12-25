@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { Button } from '@renderer/components/ui/button'
 import { Delete, CornerDownLeft } from 'lucide-react'
+import { ScanDetector } from '@renderer/lib/scan-detector'
 
 interface PinPadProps {
   onSubmit: (pin: string) => void
@@ -11,7 +12,7 @@ interface PinPadProps {
 
 export function PinPad({
   onSubmit,
-  maxLength = 4,
+  maxLength = 6,
   disabled = false
 }: PinPadProps): React.JSX.Element {
   const [pin, setPin] = useState('')
@@ -64,21 +65,39 @@ export function PinPad({
 
   // Keyboard support — registered once on mount
   useEffect(() => {
-    // Same scanner guard as CashNumpad: a barcode scanned at the login screen
-    // would otherwise be typed in as PIN attempts and submitted by its trailing
-    // Enter, burning failed logins. Also skip while a text field has focus.
+    // A barcode scanned at the login screen would otherwise be keyed in as a PIN
+    // and sent by its trailing Enter, burning failed logins. As in CashNumpad, the
+    // first digits of a scan look like typing, so they are applied and taken back
+    // when the scan is recognised. Keys typed into a text field are left alone.
+    const detector = new ScanDetector()
+    let pinBefore = ''
+    // For the tail of a scan that began before this pad was on screen.
     let lastKeyTime = 0
     const SCANNER_THRESHOLD_MS = 30
 
     const handleKeyDown = (e: KeyboardEvent): void => {
-      const tag = (e.target as HTMLElement).tagName.toLowerCase()
-      if (tag === 'input' || tag === 'textarea') return
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase() ?? ''
+      if (tag === 'input' || tag === 'textarea') {
+        detector.reset()
+        return
+      }
+
+      // Enter never presses the button that happens to have the focus: that is
+      // how a scan's Enter would press Back.
+      if (e.key === 'Enter') e.preventDefault()
       if (e.repeat) return
 
-      const now = performance.now()
-      const sinceLast = now - lastKeyTime
-      lastKeyTime = now
-      if (sinceLast < SCANNER_THRESHOLD_MS) return
+      const sinceLast = e.timeStamp - lastKeyTime
+      lastKeyTime = e.timeStamp
+
+      const verdict = detector.key(e.key, e.timeStamp)
+      if (verdict.kind === 'start') pinBefore = pinRef.current
+      if (verdict.kind === 'capture' || verdict.kind === 'scan') {
+        e.preventDefault()
+        applyPin(pinBefore)
+        return
+      }
+      if (e.key === 'Enter' && sinceLast < SCANNER_THRESHOLD_MS) return
 
       if (e.key >= '0' && e.key <= '9') {
         e.preventDefault()
@@ -87,7 +106,6 @@ export function PinPad({
         e.preventDefault()
         handleDelete()
       } else if (e.key === 'Enter') {
-        e.preventDefault()
         handleSubmit()
       } else if (e.key === 'Escape') {
         e.preventDefault()
@@ -95,15 +113,15 @@ export function PinPad({
       }
     }
 
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [handleNumber, handleDelete, handleClear, handleSubmit])
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => window.removeEventListener('keydown', handleKeyDown, true)
+  }, [applyPin, handleNumber, handleDelete, handleClear, handleSubmit])
 
   const keyClass = 'h-16 w-full rounded-xl text-2xl font-semibold tabular-nums'
 
   return (
     <div className="flex w-full max-w-xs flex-col items-center gap-6 select-none">
-      {/* PIN Display */}
+      {/* PIN Display: always `maxLength` slots, so it says nothing about the stored PIN. */}
       <div
         className="flex h-6 items-center gap-4"
         role="status"

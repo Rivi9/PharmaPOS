@@ -15,8 +15,10 @@ import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { UsersTable } from '@renderer/components/users/UsersTable'
 import { UserFormModal } from '@renderer/components/users/UserFormModal'
+import { OpenShiftsCard } from '@renderer/components/users/OpenShiftsCard'
 import { useAuthStore } from '@renderer/stores/authStore'
 import { cn } from '@renderer/lib/utils'
+import type { OpenShift } from '../../../shared/shifts'
 
 export interface User {
   id: string
@@ -39,6 +41,7 @@ interface UserStats {
 export function UsersPage(): React.JSX.Element {
   const [users, setUsers] = useState<User[]>([])
   const [stats, setStats] = useState<UserStats | null>(null)
+  const [openShifts, setOpenShifts] = useState<OpenShift[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [showFormModal, setShowFormModal] = useState(false)
   const [editingUser, setEditingUser] = useState<User | null>(null)
@@ -50,12 +53,14 @@ export function UsersPage(): React.JSX.Element {
   const loadUsers = async (): Promise<void> => {
     setIsLoading(true)
     try {
-      const [userList, userStats] = await Promise.all([
+      const [userList, userStats, shifts] = await Promise.all([
         window.electron.users.list(currentUserId),
-        window.electron.users.stats()
+        window.electron.users.stats(),
+        window.electron.shifts.listOpen()
       ])
       setUsers(userList)
       setStats(userStats)
+      setOpenShifts(shifts.filter((shift) => !shift.is_own))
       setLoadError('')
     } catch (error) {
       setLoadError(ipcErrorMessage(error, 'Could not load the users'))
@@ -145,6 +150,8 @@ export function UsersPage(): React.JSX.Element {
             </AlertDescription>
           </Alert>
         )}
+
+        <OpenShiftsCard shifts={openShifts} onClosed={loadUsers} />
 
         {/* A list that failed to load is not an empty one: no "No users yet". */}
         {!(loadError && users.length === 0) && (

@@ -7,7 +7,9 @@ import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { formatCurrency } from '@renderer/lib/calculations'
 import { usePermission } from '@renderer/hooks/usePermission'
+import { UpdateNotification } from '@renderer/components/UpdateNotification'
 import { BackupWarning } from './BackupWarning'
+import { parseStoredDate } from '../../../../shared/dates'
 
 interface HeaderProps {
   user: { full_name: string; role: string } | null
@@ -15,13 +17,8 @@ interface HeaderProps {
   onSettings: () => void
 }
 
-/** Parse a SQLite datetime string (UTC, no timezone marker) into a Date. */
-function parseSqliteDate(dt: string): Date {
-  return new Date(dt.includes('T') ? dt : dt.replace(' ', 'T') + 'Z')
-}
-
 function shiftStartTime(startedAt: string): string {
-  return parseSqliteDate(startedAt).toLocaleTimeString('en-US', {
+  return (parseStoredDate(startedAt) ?? new Date()).toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit'
   })
@@ -43,8 +40,8 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
 
   return (
     <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b bg-background px-4">
-      <div className="flex items-center gap-4">
-        <div className="flex items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-4">
+        <div className="flex shrink-0 items-center gap-2.5">
           <span className="grid size-9 place-items-center rounded-lg bg-primary text-primary-foreground">
             <Cross className="size-5" />
           </span>
@@ -52,7 +49,9 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
         </div>
 
         {currentShift && (
-          <div className="hidden items-center gap-2 sm:flex">
+          // One line high: a badge that does not fit wraps out of sight, so the
+          // notices on the right never push End Shift off a narrow till.
+          <div className="flex h-8 min-w-0 flex-1 flex-wrap items-center gap-2 overflow-hidden">
             <Badge
               variant="outline"
               className="h-8 gap-1.5 border-transparent bg-accent px-3 text-sm text-accent-foreground"
@@ -67,7 +66,7 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
         )}
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
         <BackupWarning onOpenSettings={canViewSettings ? onSettings : undefined} />
         {user && (
           <div className="hidden items-center gap-2.5 pr-1 sm:flex">
@@ -76,7 +75,7 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
                 {initials}
               </AvatarFallback>
             </Avatar>
-            <div className="leading-tight">
+            <div className="leading-tight max-xl:hidden">
               <p className="text-sm font-medium">{user.full_name}</p>
               <p className="text-xs text-muted-foreground capitalize">{user.role}</p>
             </div>
@@ -93,6 +92,9 @@ export function Header({ user, onEndShift, onSettings }: HeaderProps): React.JSX
             <TooltipContent>Settings</TooltipContent>
           </Tooltip>
         )}
+
+        {/* Right of the middle: toasts sit over the middle of the header. */}
+        <UpdateNotification />
 
         {currentShift && (
           <Button variant="destructive" onClick={onEndShift}>

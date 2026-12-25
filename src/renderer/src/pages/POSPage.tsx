@@ -10,6 +10,7 @@ import { Wallet } from 'lucide-react'
 import { toast } from 'sonner'
 import { ScrollArea } from '@renderer/components/ui/scroll-area'
 import { usePOSStore } from '@renderer/stores/posStore'
+import { useProductStore } from '@renderer/stores/productStore'
 import { useKeyboardShortcuts } from '@renderer/hooks/useKeyboardShortcuts'
 import { useBarcodeScanner, type TypedBeforeScan } from '@renderer/hooks/useBarcodeScanner'
 import { useScanBoxFocus } from '@renderer/hooks/useScanBoxFocus'
@@ -33,6 +34,9 @@ export function POSPage(): React.JSX.Element {
   const [cashMovementOpen, setCashMovementOpen] = useState(false)
   const productEntry = useRef<ProductEntryHandle>(null)
   const scanBox = useRef<HTMLInputElement>(null)
+
+  // Until something has sold, the quick items are simply the first names A to Z.
+  const hasBestSellers = useProductStore((s) => s.quickItems.some((p) => (p.sales_7d ?? 0) > 0))
 
   // Sync cart state to customer display window
   useCustomerDisplay()
@@ -117,7 +121,7 @@ export function POSPage(): React.JSX.Element {
   const handleScan = (code: string, typed: TypedBeforeScan | null): void => {
     const dialogs = openDialogCount()
     if (dialogs === 1 && searchModalOpen) {
-      productEntry.current?.searchList(code)
+      productEntry.current?.searchList(code, typed)
       return
     }
     if (dialogs > 1 || (dialogs === 1 && !receiptPreviewOpen)) {
@@ -186,7 +190,7 @@ export function POSPage(): React.JSX.Element {
         <div className="flex min-h-0 flex-1 flex-col rounded-2xl border bg-card shadow-xs">
           <div className="flex items-center justify-between border-b px-4 py-3">
             <h2 className="text-lg font-semibold">Quick items</h2>
-            <span className="text-sm text-muted-foreground">Best sellers</span>
+            {hasBestSellers && <span className="text-sm text-muted-foreground">Best sellers</span>}
           </div>
           <ScrollArea className="min-h-0 flex-1">
             <div className="p-4">

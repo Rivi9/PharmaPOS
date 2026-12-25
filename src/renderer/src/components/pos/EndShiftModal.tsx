@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { LogOut, Clock, ShoppingBag, Banknote, Receipt, Printer } from 'lucide-react'
+import { LogOut, Clock, ShoppingBag, Banknote, Receipt, Printer, TriangleAlert } from 'lucide-react'
 import {
   Dialog,
   DialogContent,
@@ -15,11 +15,21 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { cn } from '@renderer/lib/utils'
 import { CashNumpad } from '@renderer/components/ui/cash-numpad'
+import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
+import { useConfirm } from '@renderer/hooks/useConfirm'
+import { usePOSStore } from '@renderer/stores/posStore'
 import { useShiftStore } from '@renderer/stores/shiftStore'
 import { useAuthStore } from '@renderer/stores/authStore'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
-import { formatCurrency } from '@renderer/lib/calculations'
+import {
+  calculateSaleDiscountAmount,
+  calculateSubtotal,
+  calculateTotal,
+  formatCurrency
+} from '@renderer/lib/calculations'
+import type { CartItem, SaleDiscount } from '@renderer/lib/types'
 import { ipcErrorMessage } from '@renderer/lib/ipc-error'
+import { parseStoredDate } from '../../../../shared/dates'
 
 /** How long the 'press Enter again' confirmation stays armed. */
 const CONFIRM_ZERO_MS = 5000
@@ -33,13 +43,6 @@ interface EndShiftModalProps {
 
 /** The store's Shift type omits the float; the IPC row carries it. */
 type WithOpeningCash = { opening_cash?: number }
-
-/** Parse a SQLite datetime string (UTC, no timezone marker) into a Date object. */
-function parseSqliteDate(dt: string): Date {
-  // SQLite datetime('now') → "2026-02-17 03:28:56" (UTC, space separator, no Z)
-  // Convert to ISO 8601 so V8 parses it correctly as UTC.
-  return new Date(dt.includes('T') ? dt : dt.replace(' ', 'T') + 'Z')
-}
 
 /** One figure in the shift summary grid. */
 function StatTile({
@@ -63,10 +66,22 @@ function StatTile({
 }
 
 function formatDuration(startedAt: string): string {
-  const ms = Date.now() - parseSqliteDate(startedAt).getTime()
+  const ms = Date.now() - (parseStoredDate(startedAt)?.getTime() ?? Date.now())
   const h = Math.floor(ms / 3_600_000)
   const m = Math.floor((ms % 3_600_000) / 60_000)
   return h > 0 ? `${h}h ${m}m` : `${m}m`
+}
+
+/** A basket that ending the shift throws away, as the cashier should read it. */
+function lostLine(
+  what: string,
+  basket: { items: CartItem[]; saleDiscount: SaleDiscount | null },
+  currencySymbol: string
+): string {
+  const count = basket.items.reduce((n, i) => n + i.quantity, 0)
+  const subtotal = calculateSubtotal(basket.items)
+  const total = calculateTotal(subtotal, calculateSaleDiscountAmount(subtotal, basket.saleDiscount))
+  return `${what} will be lost: ${count} item${count === 1 ? '' : 's'}, ${formatCurrency(total, currencySymbol)}`
 }
 
 /**
@@ -89,11 +104,17 @@ export function EndShiftModal({
   /** Set when the shift closed but its report did not print; sign-out waits for an OK. */
   const [printWarning, setPrintWarning] = useState('')
   const [computedExpectedCash, setComputedExpectedCash] = useState<number | null>(null)
-  const [cashMovements, setCashMovements] = useState<{ cashIn: number; cashOut: number }>({
-    cashIn: 0,
-    cashOut: 0
-  })
+  const [expectedFailed, setExpectedFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  /** null while loading, and when they could not be read. */
+  const [cashMovements, setCashMovements] = useState<{ cashIn: number; cashOut: number } | null>(
+    null
+  )
   const [loadingExpectedCash, setLoadingExpectedCash] = useState(false)
+  const { confirm, confirmProps } = useConfirm()
+  const cartItems = usePOSStore((s) => s.items)
+  const saleDiscount = usePOSStore((s) => s.saleDiscount)
+  const heldSale = usePOSStore((s) => s.heldSale)
 
   const currentShift = useShiftStore((s) => s.currentShift)
   const setCurrentShift = useShiftStore((s) => s.setCurrentShift)
@@ -125,32 +146,43 @@ export function EndShiftModal({
 
   useEffect(() => {
     if (!open || !currentShift) return
+    setCashMovements(null)
     window.electron.shifts
       .cashMovements(currentShift.id)
       .then((m: { cashIn: number; cashOut: number }) => setCashMovements(m))
-      .catch(() => setCashMovements({ cashIn: 0, cashOut: 0 }))
-  }, [open, currentShift])
+      .catch(() => setCashMovements(null))
+  }, [open, currentShift, attempt])
 
   useEffect(() => {
     if (!open || !currentShift) return
 
+    // Cleared first: the last shift's figure must not stand in while this loads.
+    setComputedExpectedCash(null)
+    setExpectedFailed(false)
     setLoadingExpectedCash(true)
     window.electron.shifts
       .computeExpectedCash(currentShift.id)
       .then((cash: number) => {
         setComputedExpectedCash(cash)
       })
-      .catch(() => {
-        setComputedExpectedCash((currentShift as WithOpeningCash).opening_cash ?? 0)
-      })
+      // No stand-in figure: the float alone gave a confident, wrong Over/Short.
+      .catch(() => setExpectedFailed(true))
       .finally(() => {
         setLoadingExpectedCash(false)
       })
-  }, [open, currentShift])
+  }, [open, currentShift, attempt])
 
   const closingCashNum = parseFloat(closingCash) || 0
+  /** A lone "." is not a count. */
+  const hasCount = /\d/.test(closingCash)
   const expectedCash = computedExpectedCash ?? 0
   const cashDifference = closingCashNum - expectedCash
+
+  const unfinished = [
+    heldSale && lostLine('A sale on hold', heldSale, currencySymbol),
+    cartItems.length > 0 &&
+      lostLine('The unpaid cart', { items: cartItems, saleDiscount }, currencySymbol)
+  ].filter((line): line is string => !!line)
 
   const finishSignOut = (): void => {
     setPrintWarning('')
@@ -168,7 +200,7 @@ export function EndShiftModal({
     // A second Enter within CONFIRM_ZERO_MS is the confirmation; one stray
     // Enter only arms it, so the protection stays but the keyboard is not a dead
     // end for a drawer that really is empty.
-    if (fromKeyboard && closingCash.trim() === '') {
+    if (fromKeyboard && !hasCount) {
       if (Date.now() > confirmZeroUntil.current) {
         confirmZeroUntil.current = Date.now() + CONFIRM_ZERO_MS
         setConfirmZeroHint(true)
@@ -177,6 +209,16 @@ export function EndShiftModal({
     }
     confirmZeroUntil.current = 0
     setConfirmZeroHint(false)
+    // Signing out empties the till, so say what goes with it first.
+    if (unfinished.length > 0) {
+      const ok = await confirm({
+        title: 'End the shift and discard unfinished sales?',
+        description: unfinished.join('. '),
+        confirmLabel: 'Discard and end shift',
+        destructive: true
+      })
+      if (!ok) return
+    }
     setCountError('')
     setLoading(true)
     try {
@@ -201,7 +243,7 @@ export function EndShiftModal({
           ended_at: new Date().toISOString(),
           opening_cash: openingCash,
           closing_cash: closingCashNum,
-          expected_cash: expectedCash
+          expected_cash: computedExpectedCash ?? undefined
           // Sales totals are not passed: printShiftReport computes them from the
           // shift's own sales rows. The zeros that used to be sent were ignored.
         })
@@ -229,13 +271,19 @@ export function EndShiftModal({
 
   if (!currentShift) return <></>
 
+  // Cash actually retained: back out the float and any mid-shift movements from
+  // the expected drawer figure.
   const cashSales =
-    // Cash actually retained: back out the float and any
-    // mid-shift movements from the expected drawer figure.
-    computedExpectedCash !== null
+    computedExpectedCash !== null && cashMovements
       ? computedExpectedCash - openingCash - cashMovements.cashIn + cashMovements.cashOut
-      : 0
+      : null
   const balanced = Math.abs(cashDifference) < 1
+  // No verdict before there is something to judge: a count, or a bare Enter that
+  // is about to record Rs. 0.00.
+  const showVerdict = computedExpectedCash !== null && (hasCount || confirmZeroHint)
+  const emptyCountMeans = balanced
+    ? ''
+    : `, which is ${currencySymbol} ${Math.abs(cashDifference).toFixed(2)} ${cashDifference > 0 ? 'over' : 'short'}`
 
   return (
     <Dialog open={open} onOpenChange={printWarning ? finishSignOut : onClose}>
@@ -267,32 +315,25 @@ export function EndShiftModal({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 gap-6 overflow-y-auto overscroll-contain p-6 md:grid-cols-2">
+        <div className="grid min-h-0 flex-1 gap-6 overflow-y-auto overscroll-contain px-6 py-4 md:grid-cols-2">
           {/* Left: summary, reconciliation, notes */}
-          <div className="space-y-5">
-            {/* Shift summary */}
-            <div className="grid grid-cols-2 gap-3">
-              <StatTile icon={Clock} label="Duration">
-                {formatDuration(currentShift.started_at)}
-              </StatTile>
-              <StatTile icon={Receipt} label="Total Sales">
-                {formatCurrency(todaySalesTotal, currencySymbol)}
-              </StatTile>
-              <StatTile icon={ShoppingBag} label="Cash Sales">
-                {loadingExpectedCash ? (
-                  <Skeleton className="mt-1 h-6 w-24" />
-                ) : (
-                  formatCurrency(cashSales, currencySymbol)
-                )}
-              </StatTile>
-              <StatTile icon={Banknote} label="Opening Cash">
-                {formatCurrency(openingCash, currencySymbol)}
-              </StatTile>
-            </div>
+          <div className="space-y-4">
+            {unfinished.length > 0 && (
+              <Alert className="border-warning/30 bg-warning-muted text-warning">
+                <TriangleAlert />
+                <AlertDescription className="text-base font-medium text-warning">
+                  {unfinished.map((line) => (
+                    <span key={line} className="block">
+                      {line}
+                    </span>
+                  ))}
+                </AlertDescription>
+              </Alert>
+            )}
 
             {/* Expected vs actual */}
             <div className="space-y-2 rounded-xl border p-4 text-base">
-              {cashMovements.cashIn > 0 && (
+              {!!cashMovements && cashMovements.cashIn > 0 && (
                 <div className="flex justify-between gap-3">
                   <span className="text-muted-foreground">Cash added during shift</span>
                   <span className="font-medium tabular-nums text-info">
@@ -300,7 +341,7 @@ export function EndShiftModal({
                   </span>
                 </div>
               )}
-              {cashMovements.cashOut > 0 && (
+              {!!cashMovements && cashMovements.cashOut > 0 && (
                 <div className="flex justify-between gap-3">
                   <span className="text-muted-foreground">Cash removed during shift</span>
                   <span className="font-medium tabular-nums text-warning">
@@ -313,13 +354,14 @@ export function EndShiftModal({
                 <span className="font-semibold tabular-nums">
                   {loadingExpectedCash
                     ? 'Calculating…'
-                    : `${currencySymbol} ${expectedCash.toFixed(2)}`}
+                    : computedExpectedCash === null
+                      ? 'Not available'
+                      : `${currencySymbol} ${expectedCash.toFixed(2)}`}
                 </span>
               </div>
-              {/* Shown at zero too — a 0 count is what End Shift records when the
-                  field is empty, and hiding the shortage then is when it matters. */}
-              {!loadingExpectedCash && (
+              {showVerdict && (
                 <div
+                  data-testid="cash-verdict"
                   className={cn(
                     '-mx-2 flex justify-between gap-3 rounded-lg px-2 py-1.5 text-lg font-semibold',
                     balanced
@@ -336,6 +378,53 @@ export function EndShiftModal({
                   </span>
                 </div>
               )}
+              {/* The button takes an empty count as 0.00, so what that would mean
+                  is said here, without colouring it as a result. */}
+              {computedExpectedCash !== null && !showVerdict && (
+                <p data-testid="count-prompt" className="rounded-lg bg-muted px-3 py-2">
+                  Count the drawer and type the total. Ending now records {currencySymbol} 0.00
+                  {emptyCountMeans}.
+                </p>
+              )}
+              {confirmZeroHint && !countError && (
+                <p role="status" className="rounded-lg bg-warning-muted px-3 py-2 text-warning">
+                  No count entered. Press <kbd className="font-semibold">Enter</kbd> again to end
+                  with {currencySymbol}&nbsp;0.00, or type the amount counted.
+                </p>
+              )}
+              {expectedFailed && (
+                <div className="space-y-2">
+                  <p role="alert" className="rounded-lg bg-warning-muted px-3 py-2 text-warning">
+                    The expected cash could not be worked out, so this screen cannot say whether the
+                    drawer is over or short.
+                  </p>
+                  <Button variant="outline" onClick={() => setAttempt((n) => n + 1)}>
+                    Try again
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Shift summary */}
+            <div className="grid grid-cols-2 gap-3">
+              <StatTile icon={Clock} label="Duration">
+                {formatDuration(currentShift.started_at)}
+              </StatTile>
+              <StatTile icon={Receipt} label="Total Sales">
+                {formatCurrency(todaySalesTotal, currencySymbol)}
+              </StatTile>
+              <StatTile icon={ShoppingBag} label="Cash Sales">
+                {loadingExpectedCash ? (
+                  <Skeleton className="mt-1 h-6 w-24" />
+                ) : cashSales === null ? (
+                  '—'
+                ) : (
+                  formatCurrency(cashSales, currencySymbol)
+                )}
+              </StatTile>
+              <StatTile icon={Banknote} label="Opening Cash">
+                {formatCurrency(openingCash, currencySymbol)}
+              </StatTile>
             </div>
 
             {/* Notes */}
@@ -355,6 +444,7 @@ export function EndShiftModal({
           {/* Right: closing cash numpad */}
           <div className="space-y-3">
             <p className="text-base font-medium">Closing Cash Count</p>
+            <FieldError className="text-base font-medium">{countError || null}</FieldError>
             <div
               className={cn(
                 'rounded-xl border bg-muted/40 p-3 text-center',
@@ -365,23 +455,23 @@ export function EndShiftModal({
                 {currencySymbol}&nbsp;{closingCash || '0.00'}
               </p>
             </div>
-            <CashNumpad
-              value={closingCash}
-              onChange={(v) => {
-                setClosingCash(v)
-                if (countError) setCountError('')
-                confirmZeroUntil.current = 0
-                setConfirmZeroHint(false)
-              }}
-              onSubmit={() => handleEndShift(true)}
-            />
-            {confirmZeroHint && !countError && (
-              <p role="status" className="rounded-lg bg-warning-muted px-3 py-2 text-base text-warning">
-                No count entered. Press <kbd className="font-semibold">Enter</kbd> again to end with{' '}
-                {currencySymbol}&nbsp;0.00, or type the amount counted.
-              </p>
-            )}
-            <FieldError className="text-base font-medium">{countError || null}</FieldError>
+            {/* Off while the question is open: the numpad takes every Enter, so
+                its buttons could not be pressed from the keyboard. The box keeps
+                its height. */}
+            <div className="min-h-[286px]">
+              {!confirmProps.request && (
+                <CashNumpad
+                  value={closingCash}
+                  onChange={(v) => {
+                    setClosingCash(v)
+                    if (countError) setCountError('')
+                    confirmZeroUntil.current = 0
+                    setConfirmZeroHint(false)
+                  }}
+                  onSubmit={() => handleEndShift(true)}
+                />
+              )}
+            </div>
           </div>
         </div>
 
@@ -427,6 +517,7 @@ export function EndShiftModal({
             </Button>
           </div>
         )}
+        <ConfirmDialog {...confirmProps} />
       </DialogContent>
     </Dialog>
   )
