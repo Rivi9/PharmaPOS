@@ -9,7 +9,8 @@ import { FEFO_ORDER, sellableBatch } from '../../shared/product-search'
 import { logAudit } from './audit'
 import { normalisePhone, findCheckoutCustomer, linkEarlierSales } from './customers'
 import { planCheckoutCustomer } from '../../shared/customers'
-import { saleLineAmounts, refundLineAmounts } from './analytics/ledger'
+import { rebuildProductSalesDaily, saleLineAmounts } from './analytics/ledger'
+import { batchSales, type BatchSale } from './analytics/batch-ledger'
 import { quoteRefund, voidBlockReason, voidCheck } from './sales-history'
 import { checkSale, type SaleRequest } from './sale-check'
 
@@ -662,15 +663,8 @@ export function getBatchLedger(batchId: string): {
     selling_price: number | null
     quantity_remaining: number
   } | null
-  sold: Array<{
-    sale_id: string
-    receipt_number: string
-    created_at: string
-    quantity: number
-    cost_price: number
-    selling_price: number
-    status: string
-  }>
+  sold: BatchSale[]
+  /** Net of VAT, discounts and refunds, like the P&L. */
   totals: { quantitySold: number; revenue: number; cost: number; margin: number }
 } {
   const db = getDatabase()
@@ -685,33 +679,7 @@ export function getBatchLedger(batchId: string): {
     )
     .get(batchId) as ReturnType<typeof getBatchLedger>['batch']
 
-  const sold = db
-    .prepare(
-      `SELECT s.id as sale_id, s.receipt_number, s.created_at, s.status,
-              sib.quantity, sib.cost_price, sib.selling_price
-       FROM sale_item_batches sib
-       JOIN sales s ON s.id = sib.sale_id
-       WHERE sib.batch_id = ?
-       ORDER BY s.created_at DESC`
-    )
-    .all(batchId) as ReturnType<typeof getBatchLedger>['sold']
-
-  // Voided and refunded sales are excluded from the money, but stay in the list
-  // so the recall trail is complete.
-  const counted = sold.filter((r) => r.status === 'completed')
-  const revenue = round2(counted.reduce((sum, r) => sum + r.selling_price * r.quantity, 0))
-  const cost = round2(counted.reduce((sum, r) => sum + r.cost_price * r.quantity, 0))
-
-  return {
-    batch,
-    sold,
-    totals: {
-      quantitySold: counted.reduce((sum, r) => sum + r.quantity, 0),
-      revenue,
-      cost,
-      margin: round2(revenue - cost)
-    }
-  }
+  return { batch, ...batchSales(db, batchId) }
 }
 
 /** Cash paid in and out during a shift, for the end-of-shift summary. */
@@ -847,8 +815,8 @@ export function createRefund(
 
   return rawDb.transaction(() => {
     const sale = rawDb
-      .prepare(`SELECT status, receipt_number, created_at FROM sales WHERE id = ?`)
-      .get(saleId) as { status: string; receipt_number: string; created_at: string } | undefined
+      .prepare(`SELECT status, receipt_number FROM sales WHERE id = ?`)
+      .get(saleId) as { status: string; receipt_number: string } | undefined
     if (!sale) throw new Error('Sale not found')
     if (sale.status === 'voided') throw new Error('Cannot refund a voided sale')
 
@@ -909,9 +877,6 @@ export function createRefund(
         now
       )
 
-    // The same local date createSale filed the rollup under.
-    const saleDate = localDateString(new Date(sale.created_at))
-
     const returnedSoFar = new Map(alreadyRefunded)
     for (const item of quote.lines) {
       const soldLine = sold.find((s) => s.id === item.sale_item_id)!
@@ -930,20 +895,13 @@ export function createRefund(
         )
       }
       returnedSoFar.set(soldLine.id, (returnedSoFar.get(soldLine.id) ?? 0) + item.quantity)
-
-      // Reverse the daily rollup so reports stop counting refunded revenue.
-      const back = refundLineAmounts(soldLine, item.quantity)
-      rawDb
-        .prepare(
-          `UPDATE product_sales_daily
-             SET quantity_sold = quantity_sold - ?,
-                 revenue = revenue - ?,
-                 cost = cost - ?,
-                 profit = profit - ?
-           WHERE date = ? AND product_id = ?`
-        )
-        .run(item.quantity, back.net, back.cost, back.profit, saleDate, item.product_id)
     }
+
+    // The refund is on today's books; the day of the sale does not change (see
+    // analytics/ledger.ts). Today's rows are rebuilt from the sales and refunds,
+    // the one just inserted included, so they cannot drift from the reports.
+    const today = localDateString(new Date(now))
+    rebuildProductSalesDaily(rawDb, { start: today, end: today })
 
     // Mark the sale refunded once nothing remains refundable, so it stops being
     // counted as a completed sale. Previously the status was never updated, so
