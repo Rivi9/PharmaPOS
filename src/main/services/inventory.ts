@@ -3,9 +3,10 @@ import { getDb } from '../db/index'
 import { getDatabase, generateId } from './database'
 import { categories, suppliers, stockBatches, products, inventoryAdjustments } from '../db/schema'
 import type { Category, Supplier, StockBatch } from '../db/schema'
-import { round2 } from '../../shared/money'
+import { containsPattern } from '../../shared/like'
 import { localDateString } from '../../shared/dates'
 import { productSearchSql } from '../../shared/product-search'
+import { assertExpiryDate, assertMoney, assertName, assertQuantity } from './inventory-validation'
 
 // =====================
 // PRODUCTS
@@ -20,14 +21,27 @@ export interface ProductData {
   supplier_id?: string
   cost_price: number
   unit_price: number
-  tax_rate?: number
-  is_tax_inclusive?: number
   reorder_level?: number
   reorder_qty?: number
   unit?: string
   track_expiry?: number
   is_active?: number
 }
+
+/**
+ * SQL for a product's last known cost, as a correlated subquery on `p`: the cost
+ * of its most recently received batch that carries one, falling back to
+ * `products.cost_price`. Sold-out batches count — running out of stock does not
+ * make what it cost unknown.
+ *
+ * The fallback in `sales.createSale` follows the same order.
+ */
+const LAST_KNOWN_COST_SQL = `COALESCE((
+    SELECT lb.cost_price FROM stock_batches lb
+    WHERE lb.product_id = p.id AND lb.cost_price > 0
+    ORDER BY lb.received_date DESC, lb.created_at DESC
+    LIMIT 1
+  ), p.cost_price, 0)`
 
 export function listProducts(): any[] {
   const db = getDatabase()
@@ -42,6 +56,7 @@ export function listProducts(): any[] {
         WHERE b.product_id = p.id AND b.quantity > 0
           AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
       ), 0) as total_stock,
+      ${LAST_KNOWN_COST_SQL} as last_known_cost,
       c.name as category_name,
       s.name as supplier_name
     FROM products p
@@ -55,77 +70,19 @@ export function listProducts(): any[] {
   return productList
 }
 
-/**
- * Money and quantity validation, in the main process.
- *
- * H14: nothing validated on this side and the schema has no CHECK constraints,
- * so a negative price or negative stock was storable through a direct IPC call —
- * and a negative unit price makes every total, VAT figure and shift
- * reconciliation downstream of it wrong.
- */
-function assertMoney(label: string, value: unknown, { required = true } = {}): number | null {
-  if (value === undefined || value === null || value === '') {
-    if (required) throw new Error(`${label} is required`)
-    return null
-  }
-  const amount = Number(value)
-  if (!Number.isFinite(amount)) throw new Error(`${label} must be a number`)
-  if (amount < 0) throw new Error(`${label} cannot be negative`)
-  // Beyond this the REAL column starts losing cents, and it is far past any real
-  // pharmacy price — so it is a typo, not a transaction.
-  if (amount > 100_000_000) throw new Error(`${label} is implausibly large`)
-  return round2(amount)
-}
-
-function assertQuantity(label: string, value: unknown): number {
-  const qty = Number(value)
-  if (!Number.isFinite(qty)) throw new Error(`${label} must be a number`)
-  if (qty < 0) throw new Error(`${label} cannot be negative`)
-  if (!Number.isInteger(qty)) throw new Error(`${label} must be a whole number`)
-  if (qty > 1_000_000) throw new Error(`${label} is implausibly large`)
-  return qty
-}
-
-/**
- * H12: expiry was never validated anywhere. A typo of `2025` for `2035` silently
- * makes a full batch unsellable (FEFO excludes expired stock); `20265` sorts as a
- * far-future date and defeats every expiry alert the pharmacy relies on.
- *
- * An expiry already in the past is allowed on purpose — stock does expire while
- * it is on the shelf, and the operator has to be able to record what is really
- * there. What is rejected is a date that cannot be true.
- */
-function assertExpiryDate(value: string | null | undefined): string | null {
-  if (value === undefined || value === null || value.trim() === '') return null
-  const text = value.trim()
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) {
-    throw new Error('Expiry date must be in YYYY-MM-DD form')
-  }
-  const parsed = new Date(text + 'T00:00:00')
-  if (Number.isNaN(parsed.getTime()) || !text.startsWith(String(parsed.getFullYear()))) {
-    throw new Error(`"${text}" is not a real date`)
-  }
-  const year = parsed.getFullYear()
-  const thisYear = new Date().getFullYear()
-  if (year < thisYear - 20) throw new Error('Expiry date is too far in the past to be real')
-  if (year > thisYear + 30) throw new Error('Expiry date is too far in the future to be real')
-  return text
-}
-
-/** Names are the operator's only handle on a row; a blank one is unusable. */
-function assertName(label: string, value: unknown): string {
-  const name = String(value ?? '').trim()
-  if (!name) throw new Error(`${label} is required`)
-  if (name.length > 200) throw new Error(`${label} is too long`)
-  return name
-}
-
 export interface PagedQuery {
   search?: string
   limit?: number
   offset?: number
   /** Include discontinued products — the Inventory page's "Discontinued" filter. */
   includeInactive?: boolean
+  /**
+   * Include batches sold down to zero — the Stock Batches tab's "Show sold out"
+   * filter. Hidden by default, but never unreachable: a depleted batch still
+   * carries what it cost and its ledger is the recall trail for every unit it
+   * dispensed.
+   */
+  includeSoldOut?: boolean
 }
 
 export interface Page<T> {
@@ -136,16 +93,6 @@ export interface Page<T> {
 
 /** Cap on one page, whatever the caller asks for. */
 const MAX_PAGE = 200
-
-/**
- * Strip LIKE wildcards. `%` in a search box would match everything and `_` any
- * character; neither is meaningful in a product name, SKU or barcode. Escaping
- * would need an ESCAPE clause, so they are removed.
- */
-function likeTerm(search: string | undefined): string | null {
-  const term = (search ?? '').replace(/[%_]/g, '').trim()
-  return term ? `%${term}%` : null
-}
 
 /**
  * One page of products, searched and counted in SQL.
@@ -211,17 +158,23 @@ export function listProductsPage(query: PagedQuery = {}): Page<Record<string, un
 /** One page of stock batches, searched and counted in SQL. Same reasoning as above. */
 export function listStockBatchesPage(query: PagedQuery = {}): Page<Record<string, unknown>> {
   const db = getDatabase()
-  const term = likeTerm(query.search)
+  const search = query.search?.trim()
+  const term = search ? containsPattern(search) : null
   const limit = Math.min(Math.max(1, query.limit ?? 50), MAX_PAGE)
   const offset = Math.max(0, query.offset ?? 0)
 
-  const where = ['sb.quantity > 0', 'p.is_active = 1']
+  // A discontinued product's remaining stock is still on the shelf, and expiry
+  // alerts point at it, so its batches are listed (and badged) like any other.
+  const where: string[] = []
+  if (!query.includeSoldOut) where.push('sb.quantity > 0')
   const params: unknown[] = []
   if (term) {
-    where.push('(p.name LIKE ? OR p.sku LIKE ? OR sb.batch_number LIKE ?)')
+    where.push(
+      "(p.name LIKE ? ESCAPE '\\' OR p.sku LIKE ? ESCAPE '\\' OR sb.batch_number LIKE ? ESCAPE '\\')"
+    )
     params.push(term, term, term)
   }
-  const whereSql = `WHERE ${where.join(' AND ')}`
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
 
   const { total } = db
     .prepare(
@@ -237,12 +190,15 @@ export function listStockBatchesPage(query: PagedQuery = {}): Page<Record<string
       sb.*,
       p.name as product_name,
       p.sku,
+      p.is_active as product_is_active,
+      p.track_expiry,
       s.name as supplier_name
     FROM stock_batches sb
     JOIN products p ON sb.product_id = p.id
     LEFT JOIN suppliers s ON sb.supplier_id = s.id
     ${whereSql}
-    ORDER BY sb.expiry_date ASC NULLS LAST, sb.received_date DESC
+    -- Sold-out rows (when shown) after the stock still on the shelf.
+    ORDER BY (sb.quantity > 0) DESC, sb.expiry_date ASC NULLS LAST, sb.received_date DESC
     LIMIT ? OFFSET ?
   `
     )
@@ -272,8 +228,6 @@ export function createProduct(data: ProductData): { id: string } {
   const name = assertName('Product name', data.name)
   const costPrice = assertMoney('Cost price', data.cost_price) ?? 0
   const unitPrice = assertMoney('Selling price', data.unit_price) ?? 0
-  const taxRate = assertMoney('Tax rate', data.tax_rate ?? 0) ?? 0
-  if (taxRate > 100) throw new Error('Tax rate cannot exceed 100%')
   const reorderLevel = assertQuantity('Reorder level', data.reorder_level ?? 10)
   const reorderQty = assertQuantity('Reorder quantity', data.reorder_qty ?? 50)
 
@@ -297,8 +251,11 @@ export function createProduct(data: ProductData): { id: string } {
     data.supplier_id || null,
     costPrice,
     unitPrice,
-    taxRate,
-    data.is_tax_inclusive ?? 1,
+    // products.tax_rate is no longer used: VAT is one shop-wide rate (Settings →
+    // vat_rate), read by createSale. The column stays so no migration has to
+    // drop it; it is always written as 0 and never read.
+    0,
+    1,
     reorderLevel,
     reorderQty,
     data.unit || 'piece',
@@ -311,7 +268,42 @@ export function createProduct(data: ProductData): { id: string } {
   return { id }
 }
 
-export function updateProduct(id: string, data: Partial<ProductData>): void {
+export interface PriceFollow {
+  /** Batches that were at the old product price and now follow the new one. */
+  followed: { id: string; from: number }[]
+  /** Batches with stock that keep a price of their own after a price change. */
+  keptOwnPrice: number
+}
+
+/**
+ * A batch with no selling price of its own follows the product price. One that
+ * merely repeats the old product price (every imported batch used to) would pin
+ * the till to it, so it is blanked; a deliberately different price stays.
+ */
+function followProductPrice(productId: string, oldPrice: number, newPrice: number): PriceFollow {
+  const db = getDatabase()
+  const followed = db
+    .prepare(
+      `SELECT id, selling_price AS "from" FROM stock_batches
+       WHERE product_id = ? AND selling_price IS NOT NULL
+         AND ROUND(selling_price, 2) = ROUND(?, 2)`
+    )
+    .all(productId, oldPrice) as PriceFollow['followed']
+  const blank = db.prepare('UPDATE stock_batches SET selling_price = NULL WHERE id = ?')
+  for (const batch of followed) blank.run(batch.id)
+
+  const { kept } = db
+    .prepare(
+      `SELECT COUNT(*) AS kept FROM stock_batches
+       WHERE product_id = ? AND quantity > 0 AND selling_price IS NOT NULL
+         AND ROUND(selling_price, 2) <> ROUND(?, 2)`
+    )
+    .get(productId, newPrice) as { kept: number }
+
+  return { followed, keptOwnPrice: kept }
+}
+
+export function updateProduct(id: string, data: Partial<ProductData>): PriceFollow {
   const db = getDatabase()
   const now = new Date().toISOString()
 
@@ -352,16 +344,6 @@ export function updateProduct(id: string, data: Partial<ProductData>): void {
     fields.push('unit_price = ?')
     values.push(assertMoney('Selling price', data.unit_price))
   }
-  if (data.tax_rate !== undefined) {
-    const taxRate = assertMoney('Tax rate', data.tax_rate) ?? 0
-    if (taxRate > 100) throw new Error('Tax rate cannot exceed 100%')
-    fields.push('tax_rate = ?')
-    values.push(taxRate)
-  }
-  if (data.is_tax_inclusive !== undefined) {
-    fields.push('is_tax_inclusive = ?')
-    values.push(data.is_tax_inclusive)
-  }
   if (data.reorder_level !== undefined) {
     fields.push('reorder_level = ?')
     values.push(assertQuantity('Reorder level', data.reorder_level))
@@ -387,13 +369,41 @@ export function updateProduct(id: string, data: Partial<ProductData>): void {
   values.push(now)
   values.push(id)
 
-  db.prepare(
-    `
+  let result: PriceFollow = { followed: [], keptOwnPrice: 0 }
+  db.transaction(() => {
+    const before = getProductRow(id) as { unit_price: number } | undefined
+    db.prepare(
+      `
     UPDATE products
     SET ${fields.join(', ')}
     WHERE id = ?
   `
-  ).run(...values)
+    ).run(...values)
+    const after = getProductRow(id) as { unit_price: number } | undefined
+    if (before && after && before.unit_price !== after.unit_price) {
+      result = followProductPrice(id, before.unit_price, after.unit_price)
+    }
+  })()
+  return result
+}
+
+/**
+ * What the Excel import needs to recognise rows that already exist, discontinued
+ * products included: barcode and SKU are UNIQUE, and a row with neither is
+ * matched on name, generic name and unit.
+ */
+export function listProductCodes(): {
+  id: string
+  name: string
+  generic_name: string | null
+  unit: string | null
+  barcode: string | null
+  sku: string | null
+  is_active: number
+}[] {
+  return getDatabase()
+    .prepare('SELECT id, name, generic_name, unit, barcode, sku, is_active FROM products')
+    .all() as ReturnType<typeof listProductCodes>
 }
 
 /** Bring a soft-deleted product back. Delete is a flag flip, so nothing is lost. */
@@ -416,21 +426,36 @@ export function deleteProduct(id: string): void {
   ).run(new Date().toISOString(), id)
 }
 
+/**
+ * The Inventory page's low-stock banner.
+ *
+ * Same definition as the dashboard's `getLowStockAlerts`: sellable stock only
+ * (positive, unexpired — what `deductStockFEFO` will actually dispense), and only
+ * products that have ever been stocked. This used to sum every batch, expired
+ * ones included, and count never-stocked catalogue rows, so 500 expired units
+ * kept a product off this list while the dashboard flagged it — the two screens
+ * disagreed on the same product.
+ */
 export function getLowStockProducts(): any[] {
   const db = getDatabase()
 
   const lowStock = db
     .prepare(
       `
-    SELECT
-      p.*,
-      COALESCE(SUM(sb.quantity), 0) as total_stock
-    FROM products p
-    LEFT JOIN stock_batches sb ON p.id = sb.product_id
-    WHERE p.is_active = 1
-    GROUP BY p.id
-    HAVING total_stock <= p.reorder_level
-    ORDER BY total_stock ASC, p.name ASC
+    SELECT * FROM (
+      SELECT
+        p.*,
+        COALESCE((
+          SELECT SUM(b.quantity) FROM stock_batches b
+          WHERE b.product_id = p.id AND b.quantity > 0
+            AND (b.expiry_date IS NULL OR b.expiry_date = '' OR b.expiry_date >= date('now','localtime'))
+        ), 0) as total_stock
+      FROM products p
+      WHERE p.is_active = 1
+        AND EXISTS (SELECT 1 FROM stock_batches b WHERE b.product_id = p.id)
+    )
+    WHERE total_stock <= reorder_level
+    ORDER BY total_stock ASC, name ASC
   `
     )
     .all()
@@ -668,6 +693,50 @@ export interface StockBatchData {
   supplier_id?: string
 }
 
+/**
+ * A batch's cost is what the stock cost to buy, and it is the basis of every
+ * margin and valuation figure built on it. 0 is refused rather than stored: an
+ * empty cost field arrived as 0, and a sale from that batch then reported a 100%
+ * margin that no report could tell apart from a real one.
+ */
+function assertBatchCost(value: unknown): number {
+  const cost = assertMoney('Cost price', value) ?? 0
+  if (cost <= 0) {
+    throw new Error('Cost price must be more than 0 — enter what this stock cost to buy')
+  }
+  return cost
+}
+
+/**
+ * Carry the latest purchase cost onto the product.
+ *
+ * `products.cost_price` used to be only whatever was typed on the product form —
+ * 0 for every imported product — and nothing ever updated it from received
+ * stock. It is now the product's last known cost: refreshed whenever a batch is
+ * received or its cost or received date is corrected, and never reset when the
+ * stock runs out, so a sold-out product still has a cost for reports, the CSV
+ * export and the sale-cost fallback.
+ *
+ * Only ever moves to a real (non-zero) batch cost. With no costed batch at all
+ * the typed value is left as it is.
+ */
+function refreshProductCost(productId: string): void {
+  const db = getDatabase()
+  const latest = db
+    .prepare(
+      `SELECT cost_price FROM stock_batches
+       WHERE product_id = ? AND cost_price > 0
+       ORDER BY received_date DESC, created_at DESC
+       LIMIT 1`
+    )
+    .get(productId) as { cost_price: number } | undefined
+  if (!latest) return
+  db.prepare(
+    `UPDATE products SET cost_price = ?, updated_at = ?
+     WHERE id = ? AND cost_price IS NOT ?`
+  ).run(latest.cost_price, new Date().toISOString(), productId, latest.cost_price)
+}
+
 export function getStockBatches(productId: string): StockBatch[] {
   const drizzleDb = getDb()
   return drizzleDb
@@ -683,6 +752,15 @@ export function getStockBatchById(id: string): StockBatch | undefined {
   return drizzleDb.select().from(stockBatches).where(eq(stockBatches.id, id)).get()
 }
 
+const EXPIRY_REQUIRED = 'This product tracks expiry — enter the expiry date printed on the pack'
+
+function tracksExpiry(productId: string): boolean {
+  const row = getDatabase()
+    .prepare('SELECT track_expiry FROM products WHERE id = ?')
+    .get(productId) as { track_expiry: number | null } | undefined
+  return !!row && row.track_expiry !== 0
+}
+
 export function createStockBatch(data: StockBatchData): { id: string } {
   const drizzleDb = getDb()
   const id = crypto.randomUUID()
@@ -692,30 +770,34 @@ export function createStockBatch(data: StockBatchData): { id: string } {
   const receivedDate = data.received_date || localDateString()
 
   const quantity = assertQuantity('Quantity', data.quantity)
-  const costPrice = assertMoney('Cost price', data.cost_price) ?? 0
+  const costPrice = assertBatchCost(data.cost_price)
   const sellingPrice = assertMoney('Selling price', data.selling_price, { required: false })
   const expiryDate = assertExpiryDate(data.expiry_date)
+  if (!expiryDate && tracksExpiry(data.product_id)) throw new Error(EXPIRY_REQUIRED)
 
-  drizzleDb
-    .insert(stockBatches)
-    .values({
-      id,
-      productId: data.product_id,
-      batchNumber: data.batch_number?.trim() || null,
-      quantity,
-      costPrice,
-      sellingPrice,
-      expiryDate,
-      receivedDate,
-      supplierId: data.supplier_id ?? null,
-      createdAt: now
-    })
-    .run()
+  getDatabase().transaction(() => {
+    drizzleDb
+      .insert(stockBatches)
+      .values({
+        id,
+        productId: data.product_id,
+        batchNumber: data.batch_number?.trim() || null,
+        quantity,
+        costPrice,
+        sellingPrice,
+        expiryDate,
+        receivedDate,
+        supplierId: data.supplier_id ?? null,
+        createdAt: now
+      })
+      .run()
+    refreshProductCost(data.product_id)
+  })()
 
   return { id }
 }
 
-export function listStockBatches(): any[] {
+export function listStockBatches({ includeSoldOut = false } = {}): any[] {
   const db = getDatabase()
 
   const batches = db
@@ -731,7 +813,7 @@ export function listStockBatches(): any[] {
     LEFT JOIN suppliers s ON sb.supplier_id = s.id
     -- Batches of a soft-deleted product used to stay listed, and could still
     -- receive new stock via the Receive Stock combobox.
-    WHERE sb.quantity > 0 AND p.is_active = 1
+    WHERE p.is_active = 1 ${includeSoldOut ? '' : 'AND sb.quantity > 0'}
     ORDER BY sb.expiry_date ASC NULLS LAST, sb.received_date DESC
   `
     )
@@ -761,13 +843,19 @@ export function updateStockBatch(id: string, data: Partial<StockBatchData>): voi
   }
   if (data.cost_price !== undefined) {
     fields.push('cost_price = ?')
-    values.push(assertMoney('Cost price', data.cost_price))
+    values.push(assertBatchCost(data.cost_price))
   }
   if (data.selling_price !== undefined) {
     fields.push('selling_price = ?')
     values.push(assertMoney('Selling price', data.selling_price, { required: false }))
   }
   if (data.expiry_date !== undefined) {
+    // Removing a date is the same hole as receiving without one. A batch that
+    // never had one stays editable.
+    const current = getStockBatchById(id)
+    if (!assertExpiryDate(data.expiry_date) && current?.expiryDate) {
+      if (tracksExpiry(current.productId)) throw new Error(EXPIRY_REQUIRED)
+    }
     fields.push('expiry_date = ?')
     // NULL, never '': an empty string sorts below every date comparison, which
     // silently suppressed every expiry warning for that batch (H8).
@@ -794,13 +882,24 @@ export function updateStockBatch(id: string, data: Partial<StockBatchData>): voi
 
   values.push(id)
 
-  db.prepare(
+  db.transaction(() => {
+    db.prepare(
+      `
+      UPDATE stock_batches
+      SET ${fields.join(', ')}
+      WHERE id = ?
     `
-    UPDATE stock_batches
-    SET ${fields.join(', ')}
-    WHERE id = ?
-  `
-  ).run(...values)
+    ).run(...values)
+
+    // A corrected cost, or a corrected received date that changes which batch is
+    // the latest, changes the product's last known cost.
+    if (data.cost_price !== undefined || data.received_date !== undefined) {
+      const row = db.prepare('SELECT product_id FROM stock_batches WHERE id = ?').get(id) as
+        | { product_id: string }
+        | undefined
+      if (row) refreshProductCost(row.product_id)
+    }
+  })()
 }
 
 export function deleteStockBatch(id: string): void {
@@ -814,6 +913,24 @@ export function deleteStockBatch(id: string): void {
 
   if (batch.quantity > 0) {
     throw new Error('Cannot delete batch with remaining stock')
+  }
+
+  // Sold-out batches are listable now (the "Show sold out" filter), which makes
+  // this reachable for batches that were actually dispensed. Their rows are the
+  // recall trail — which customers received this lot — and the foreign keys
+  // would refuse the delete anyway, with a raw SQLite message.
+  const history = getDatabase()
+    .prepare(
+      `SELECT 1 FROM sale_item_batches WHERE batch_id = ?
+       UNION ALL SELECT 1 FROM sale_items WHERE batch_id = ?
+       UNION ALL SELECT 1 FROM inventory_adjustments WHERE batch_id = ?
+       LIMIT 1`
+    )
+    .get(id, id, id)
+  if (history) {
+    throw new Error(
+      'This batch has sales or stock adjustments recorded against it, so it is kept as part of the stock history'
+    )
   }
 
   drizzleDb.delete(stockBatches).where(eq(stockBatches.id, id)).run()
@@ -888,7 +1005,6 @@ export function exportProductsToCSV(): string {
     'Supplier',
     'Cost Price',
     'Unit Price',
-    'Tax Rate',
     'Stock',
     'Unit',
     'Reorder Level',
@@ -903,9 +1019,11 @@ export function exportProductsToCSV(): string {
     p.barcode || '',
     p.category_name || '',
     p.supplier_name || '',
-    p.cost_price.toString(),
+    // The last known cost, not just what was typed on the product form:
+    // imported products carried 0 there, and the export reported it as their
+    // cost even with costed stock on the shelf or long since sold.
+    String(p.last_known_cost ?? p.cost_price),
     p.unit_price.toString(),
-    p.tax_rate.toString(),
     (p.total_stock || 0).toString(),
     p.unit,
     p.reorder_level.toString(),

@@ -1,80 +1,33 @@
-import { useEffect, useState } from 'react'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
 import { Button } from './ui/button'
 import { Progress } from './ui/progress'
 import { Alert, AlertDescription, AlertTitle } from './ui/alert'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from './ui/dialog'
 import { Download, RefreshCw, AlertTriangle, RotateCw } from 'lucide-react'
 import { ConfirmDialog } from '@renderer/components/ui/confirm-dialog'
 import { useConfirm } from '@renderer/hooks/useConfirm'
+import { usePermission } from '@renderer/hooks/usePermission'
+import { ipcErrorMessage } from '@renderer/lib/ipc-error'
+import { useUpdateStore } from '@renderer/stores/updateStore'
 
-interface UpdateInfo {
-  version: string
-  releaseNotes?: string
-}
+const set = useUpdateStore.setState
 
-interface DownloadProgress {
-  percent: number
-  transferred: number
-  total: number
-  bytesPerSecond: number
-}
-
+/**
+ * A button in the header that opens the details. It used to be a card fixed over
+ * Recall, Clear and Pay that could not be closed.
+ */
 export function UpdateNotification(): React.JSX.Element | null {
-  const [updateAvailable, setUpdateAvailable] = useState(false)
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
-  const [downloading, setDownloading] = useState(false)
-  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
-  const [updateDownloaded, setUpdateDownloaded] = useState(false)
-  const [updateError, setUpdateError] = useState('')
+  const { available, info, downloading, progress, downloaded, error, open, dismissed } =
+    useUpdateStore()
   const { confirm, confirmProps } = useConfirm()
-
-  useEffect(() => {
-    // Listen for update events
-    const handleUpdateStatus = (
-      _event: unknown,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- payload shape differs per event
-      status: { event: string; data: any }
-    ): void => {
-      switch (status.event) {
-        case 'update-available':
-          // Squirrel starts downloading as soon as it finds an update, so this
-          // means "downloading", not "ready to download".
-          setUpdateAvailable(true)
-          setUpdateInfo(status.data)
-          setUpdateError('')
-          setDownloading(true)
-          break
-
-        case 'download-progress':
-          setDownloading(true)
-          setDownloadProgress(status.data)
-          break
-
-        case 'update-downloaded':
-          setDownloading(false)
-          setUpdateDownloaded(true)
-          break
-
-        case 'update-error':
-          // Shown inside the card, not as an alert(): a modal that steals focus
-          // mid-transaction over a failed background download is worse than the
-          // failure itself, and the till can carry on running the old version.
-          setDownloading(false)
-          setUpdateError(status.data?.message || 'The update could not be downloaded.')
-          break
-      }
-    }
-
-    window.electron.ipcRenderer.on('update-status', handleUpdateStatus)
-
-    return () => {
-      window.electron.ipcRenderer.removeListener('update-status', handleUpdateStatus)
-    }
-  }, [])
-
-  const handleDownload = (): void => {
-    window.electron.updates.download()
-  }
+  // The main process refuses the install for anyone else (it closes the till).
+  const canInstall = usePermission('settings:update')
 
   const handleInstall = async (): Promise<void> => {
     const ok = await confirm({
@@ -83,93 +36,102 @@ export function UpdateNotification(): React.JSX.Element | null {
         'The till closes immediately. Finish or cancel the sale on screen first — anything in the cart is lost, and an open shift stays open until you close it after the restart.',
       confirmLabel: 'Restart and install'
     })
-    if (ok) window.electron.updates.install()
+    if (!ok) return
+    try {
+      await window.electron.updates.install()
+    } catch (err) {
+      set({ error: ipcErrorMessage(err, 'The update could not be installed.') })
+    }
   }
 
-  if (!updateAvailable && !updateError) {
-    return null
+  if (!available || dismissed) return null
+
+  if (!canInstall) {
+    return downloaded ? (
+      <span className="text-sm text-muted-foreground">Update ready, ask an admin</span>
+    ) : null
   }
+
+  const label = downloaded ? 'Update ready' : error ? 'Update failed' : 'Updating…'
 
   return (
-    <div className="fixed right-4 bottom-4 z-50 w-[min(24rem,calc(100vw-2rem))]">
-      <Card className="rounded-2xl shadow-lg ring-primary/30">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-lg font-semibold">
-            <span className="flex size-9 items-center justify-center rounded-full bg-accent text-accent-foreground">
-              <RefreshCw className={downloading ? 'size-5 animate-spin' : 'size-5'} />
-            </span>
-            {updateAvailable ? 'Update Available' : 'Update'}
-          </CardTitle>
-          <CardDescription className="text-base">
-            {updateDownloaded
-              ? updateInfo?.version
-                ? `Version ${updateInfo.version} is ready to install`
-                : 'A new version is ready to install'
-              : downloading
-                ? 'Downloading a new version in the background'
-                : 'A new version is available'}
-          </CardDescription>
-        </CardHeader>
+    <>
+      <Button variant="outline" onClick={() => set({ open: true })}>
+        {error ? (
+          <AlertTriangle className="text-destructive" />
+        ) : (
+          <RefreshCw className={downloading ? 'animate-spin' : undefined} />
+        )}
+        {label}
+      </Button>
 
-        <CardContent className="space-y-3">
-          {updateError && (
+      <Dialog open={open} onOpenChange={(next) => set({ open: next })}>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-xl font-semibold">{label}</DialogTitle>
+            <DialogDescription className="text-base">
+              {downloaded
+                ? info?.version
+                  ? `Version ${info.version} is ready to install`
+                  : 'A new version is ready to install'
+                : downloading
+                  ? 'Downloading a new version. You can keep using the till.'
+                  : 'A new version is available'}
+            </DialogDescription>
+          </DialogHeader>
+
+          {error && (
             <Alert variant="destructive" className="bg-destructive/10">
               <AlertTriangle />
               <AlertTitle>Update failed</AlertTitle>
               <AlertDescription>
-                <p className="break-words">{updateError}</p>
+                <p className="break-words">{error}</p>
                 <p className="mt-1 text-muted-foreground">
                   The till keeps working on the current version.
                 </p>
               </AlertDescription>
             </Alert>
           )}
-          {!updateDownloaded ? (
-            <>
-              {downloading && downloadProgress ? (
-                <div className="space-y-2">
-                  <Progress value={downloadProgress.percent} />
-                  <p className="text-center text-sm text-muted-foreground tabular-nums">
-                    {downloadProgress.percent.toFixed(0)}% -{' '}
-                    {formatBytes(downloadProgress.bytesPerSecond)}/s
-                  </p>
-                </div>
-              ) : downloading ? (
-                // Squirrel reports no progress. Offering "Download Update" here
-                // only started a second check while the first was downloading.
-                <p className="text-base text-muted-foreground">
-                  Downloading… you can keep using the till.
-                </p>
-              ) : (
-                <Button
-                  size="lg"
-                  onClick={() => {
-                    setUpdateError('')
-                    handleDownload()
-                  }}
-                  className="w-full"
-                >
-                  <Download />
-                  {updateError ? 'Try again' : 'Download Update'}
-                </Button>
-              )}
-            </>
-          ) : (
+
+          {/* Squirrel reports no progress, and a second Download only started a
+              second check while the first was still running. */}
+          {downloading && progress && (
             <div className="space-y-2">
-              <p className="text-base text-muted-foreground">
-                Update downloaded and ready to install
+              <Progress value={progress.percent} />
+              <p className="text-center text-sm text-muted-foreground tabular-nums">
+                {progress.percent.toFixed(0)}% - {formatBytes(progress.bytesPerSecond)}/s
               </p>
-              <Button size="lg" onClick={handleInstall} className="w-full">
+            </div>
+          )}
+
+          <DialogFooter className="gap-3">
+            <Button variant="outline" size="lg" onClick={() => set({ dismissed: true })}>
+              Later
+            </Button>
+            {downloaded ? (
+              <Button size="lg" onClick={handleInstall}>
                 <RotateCw />
                 Install & Restart
               </Button>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <ConfirmDialog {...confirmProps} />
-    </div>
+            ) : (
+              !downloading && (
+                <Button
+                  size="lg"
+                  onClick={() => {
+                    set({ error: '' })
+                    window.electron.updates.download()
+                  }}
+                >
+                  <Download />
+                  {error ? 'Try again' : 'Download Update'}
+                </Button>
+              )
+            )}
+          </DialogFooter>
+          <ConfirmDialog {...confirmProps} />
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }
 

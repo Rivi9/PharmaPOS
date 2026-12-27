@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { toast } from 'sonner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@renderer/components/ui/tabs'
 import {
@@ -61,6 +61,7 @@ import { NumberInput } from '@renderer/components/common/number-input'
 import { PrinterSetupWizard } from '@renderer/components/settings/PrinterSetupWizard'
 import { useSettingsStore } from '@renderer/stores/settingsStore'
 import { useAuthStore } from '@renderer/stores/authStore'
+import { useSettingsTabStore } from '@renderer/stores/settingsTabStore'
 import { useConfirm } from '@renderer/hooks/useConfirm'
 import { useThemeStore, type ThemePreference } from '@renderer/hooks/useTheme'
 import {
@@ -83,9 +84,12 @@ import {
   Monitor,
   KeyRound,
   Copy,
+  Usb,
+  FolderOpen,
   CheckCircle2,
   AlertCircle
 } from 'lucide-react'
+import { formatDisplayDateTime } from '../../../shared/dates'
 
 interface LocalBackup {
   path: string
@@ -101,6 +105,8 @@ interface SchedulerStatus {
   lastBackup: string | null
   lastError: string | null
   nextRun: string | null
+  /** A new recovery key was made on this computer and has not been written down yet. */
+  recoveryKeyReplaced: boolean
 }
 
 interface PortInfo {
@@ -122,7 +128,17 @@ const THEME_OPTIONS: Array<{ value: ThemePreference; label: string; icon: typeof
   { value: 'system', label: 'System', icon: Monitor }
 ]
 
-const TAB_CONTENT_CLASS = 'mt-0 min-h-0 overflow-y-auto overscroll-contain pb-6 pr-1'
+// `@container`: the tab layouts below respond to the width the content actually
+// gets (screen minus sidebar and tab list), not to the viewport.
+const TAB_CONTENT_CLASS = '@container mt-0 min-h-0 overflow-y-auto overscroll-contain pb-6 pr-1'
+/**
+ * Tabs with several cards. A single form column stays max-w-3xl so fields do
+ * not stretch across a 1920px screen, but on a wide (maximised) till the cards
+ * go two-up instead of leaving half the screen empty. Rows are `auto 1fr` so a
+ * card spanning both rows grows the second row, not a gap under the first.
+ */
+const CARD_GRID_CLASS =
+  'grid max-w-3xl items-start gap-6 @5xl:max-w-[100rem] @5xl:grid-cols-2 @5xl:grid-rows-[auto_1fr]'
 const TAB_TRIGGER_CLASS =
   'h-14 flex-none justify-start gap-3 px-4 [&_svg:not([class*=size-])]:size-5'
 
@@ -156,7 +172,8 @@ export function SettingsPage(): React.JSX.Element {
     running: false,
     lastBackup: null,
     lastError: null,
-    nextRun: null
+    nextRun: null,
+    recoveryKeyReplaced: false
   })
   const [restoreTarget, setRestoreTarget] = useState<string | null>(null)
   const [restorePassword, setRestorePassword] = useState('')
@@ -268,11 +285,6 @@ export function SettingsPage(): React.JSX.Element {
     try {
       await window.electron.display.connect(displayPort, displayBaud)
       toast.success(`Connected to ${displayPort} at ${displayBaud} baud`)
-
-      // Persist to DB on successful connection
-      await window.electron.setSetting('display_port', displayPort)
-      await window.electron.setSetting('display_baud_rate', displayBaud.toString())
-
       await loadDisplayStatus()
     } catch (err) {
       toast.error('Could not connect to the display', { description: ipcErrorMessage(err) })
@@ -325,7 +337,7 @@ export function SettingsPage(): React.JSX.Element {
     if (!user?.id) return
     try {
       const status = await window.electron.backup.schedulerStatus(user.id)
-      setSchedulerStatus(status as SchedulerStatus)
+      setSchedulerStatus(status)
     } catch (err) {
       console.warn('Failed to load scheduler status:', err)
     }
@@ -343,11 +355,25 @@ export function SettingsPage(): React.JSX.Element {
     if (value === 'backup') handleBackupTabOpen()
   }
 
+  // The backup warning in the header opens this page on the Backup tab.
+  const openRequestedTab = useEffectEvent((tab: string) => {
+    useSettingsTabStore.getState().requestTab(null)
+    handleTabChange(tab)
+  })
+  const requestedTab = useSettingsTabStore((s) => s.requestedTab)
+  useEffect(() => {
+    if (requestedTab) openRequestedTab(requestedTab)
+  }, [requestedTab])
+
   const handleShowRecoveryKey = async (): Promise<void> => {
     if (!user?.id) return
     try {
-      const result = await window.electron.backup.recoveryKey(user.id)
-      setRecoveryKey((result as { key: string }).key)
+      const { key, replaced } = (await window.electron.backup.recoveryKey(user.id)) as {
+        key: string
+        replaced: boolean
+      }
+      setRecoveryKey(key)
+      if (replaced) setSchedulerStatus((prev) => ({ ...prev, recoveryKeyReplaced: true }))
     } catch (err) {
       toast.error('Could not show the recovery key', { description: ipcErrorMessage(err) })
     }
@@ -375,6 +401,35 @@ export function SettingsPage(): React.JSX.Element {
       toast.error('Backup failed', { description: ipcErrorMessage(err) })
     } finally {
       setBackupBusy(false)
+      void loadSchedulerStatus()
+    }
+  }
+
+  const handleCopyBackup = async (backupPath: string): Promise<void> => {
+    setBackupBusy(true)
+    try {
+      const copy = await window.electron.backup.copyToFolder(backupPath)
+      if (!copy) return
+      if (copy.sameDisk) {
+        toast.warning('Backup copied, but to the same disk as PharmaPOS', {
+          description: 'If that disk fails, both copies are lost. Use a USB drive as well.'
+        })
+      } else {
+        toast.success('Backup copied and checked', { description: copy.path })
+      }
+    } catch (err) {
+      toast.error('Could not copy the backup', { description: ipcErrorMessage(err) })
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  const handleRestoreFromFile = async (): Promise<void> => {
+    try {
+      const file = await window.electron.backup.chooseRestoreFile()
+      if (file) openRestoreDialog(file.path)
+    } catch (err) {
+      toast.error('Could not open that file', { description: ipcErrorMessage(err) })
     }
   }
 
@@ -548,7 +603,7 @@ export function SettingsPage(): React.JSX.Element {
 
         {/* ── Business Tab ───────────────────────────────────────────── */}
         <TabsContent value="business" className={TAB_CONTENT_CLASS}>
-          <div className="flex max-w-3xl flex-col gap-6">
+          <div className="flex max-w-3xl flex-col gap-6 @5xl:max-w-[100rem]">
             <div className="flex items-center justify-between gap-4">
               <p className="text-base text-muted-foreground">
                 Changes on this page apply after you save.
@@ -559,121 +614,125 @@ export function SettingsPage(): React.JSX.Element {
               </Button>
             </div>
 
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg">Business Information</CardTitle>
-                <CardDescription className="text-base">
-                  Configure your pharmacy details for receipts
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <FieldGroup className="gap-5">
-                  <Field>
-                    <FieldLabel htmlFor="business-name">Business Name</FieldLabel>
-                    <Input
-                      id="business-name"
-                      value={localSettings.business_name}
-                      onChange={(e) => handleChange('business_name', e.target.value)}
-                      placeholder="My Pharmacy"
-                    />
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor="business-address">Address</FieldLabel>
-                    <Input
-                      id="business-address"
-                      value={localSettings.business_address}
-                      onChange={(e) => handleChange('business_address', e.target.value)}
-                      placeholder="123 Main Street, Colombo"
-                    />
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor="business-phone">Phone</FieldLabel>
-                    <Input
-                      id="business-phone"
-                      value={localSettings.business_phone}
-                      onChange={(e) => handleChange('business_phone', e.target.value)}
-                      placeholder="011-2345678"
-                    />
-                  </Field>
-                </FieldGroup>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg">Tax &amp; Currency</CardTitle>
-                <CardDescription className="text-base">
-                  Configure tax and currency settings
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <FieldGroup className="gap-5">
-                  <div className="grid gap-5 sm:grid-cols-2">
-                    <Field data-invalid={Boolean(fieldErrors.vat_rate)}>
-                      <FieldLabel htmlFor="vat-rate">VAT Rate (%)</FieldLabel>
-                      <NumberInput
-                        id="vat-rate"
-                        decimal
-                        value={localSettings.vat_rate}
-                        onValueChange={(v) => handleChange('vat_rate', v)}
-                        placeholder="0"
-                        aria-invalid={Boolean(fieldErrors.vat_rate)}
-                      />
-                      <FieldError>{fieldErrors.vat_rate}</FieldError>
-                    </Field>
-                    <Field data-invalid={Boolean(fieldErrors.currency_symbol)}>
-                      <FieldLabel htmlFor="currency-symbol">Currency Symbol</FieldLabel>
+            <div className={CARD_GRID_CLASS}>
+              <Card className="@5xl:row-span-2">
+                <CardHeader>
+                  <CardTitle className="text-lg">Business Information</CardTitle>
+                  <CardDescription className="text-base">
+                    Configure your pharmacy details for receipts
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <FieldGroup className="gap-5">
+                    <Field>
+                      <FieldLabel htmlFor="business-name">Business Name</FieldLabel>
                       <Input
-                        id="currency-symbol"
-                        value={localSettings.currency_symbol}
-                        onChange={(e) => handleChange('currency_symbol', e.target.value)}
-                        placeholder="Rs."
-                        maxLength={5}
-                        aria-invalid={Boolean(fieldErrors.currency_symbol)}
+                        id="business-name"
+                        value={localSettings.business_name}
+                        onChange={(e) => handleChange('business_name', e.target.value)}
+                        placeholder="My Pharmacy"
                       />
-                      <FieldError>{fieldErrors.currency_symbol}</FieldError>
                     </Field>
-                  </div>
-                  <Separator />
-                  <Field orientation="horizontal">
-                    <FieldContent>
-                      <FieldLabel htmlFor="card-payment-enabled" className="text-base">
-                        Accept card payments
-                      </FieldLabel>
-                      <FieldDescription>
-                        Turn card off if this pharmacy has no card terminal — the Card button is
-                        then hidden at checkout and card sales are rejected.
-                      </FieldDescription>
-                    </FieldContent>
-                    <Switch
-                      id="card-payment-enabled"
-                      checked={localSettings.card_payment_enabled !== '0'}
-                      onCheckedChange={(on) => handleChange('card_payment_enabled', on ? '1' : '0')}
+                    <Field>
+                      <FieldLabel htmlFor="business-address">Address</FieldLabel>
+                      <Input
+                        id="business-address"
+                        value={localSettings.business_address}
+                        onChange={(e) => handleChange('business_address', e.target.value)}
+                        placeholder="123 Main Street, Colombo"
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="business-phone">Phone</FieldLabel>
+                      <Input
+                        id="business-phone"
+                        value={localSettings.business_phone}
+                        onChange={(e) => handleChange('business_phone', e.target.value)}
+                        placeholder="011-2345678"
+                      />
+                    </Field>
+                  </FieldGroup>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-lg">Tax &amp; Currency</CardTitle>
+                  <CardDescription className="text-base">
+                    Configure tax and currency settings
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <FieldGroup className="gap-5">
+                    <div className="grid gap-5 sm:grid-cols-2">
+                      <Field data-invalid={Boolean(fieldErrors.vat_rate)}>
+                        <FieldLabel htmlFor="vat-rate">VAT Rate (%)</FieldLabel>
+                        <NumberInput
+                          id="vat-rate"
+                          decimal
+                          value={localSettings.vat_rate}
+                          onValueChange={(v) => handleChange('vat_rate', v)}
+                          placeholder="0"
+                          aria-invalid={Boolean(fieldErrors.vat_rate)}
+                        />
+                        <FieldError>{fieldErrors.vat_rate}</FieldError>
+                      </Field>
+                      <Field data-invalid={Boolean(fieldErrors.currency_symbol)}>
+                        <FieldLabel htmlFor="currency-symbol">Currency Symbol</FieldLabel>
+                        <Input
+                          id="currency-symbol"
+                          value={localSettings.currency_symbol}
+                          onChange={(e) => handleChange('currency_symbol', e.target.value)}
+                          placeholder="Rs."
+                          maxLength={5}
+                          aria-invalid={Boolean(fieldErrors.currency_symbol)}
+                        />
+                        <FieldError>{fieldErrors.currency_symbol}</FieldError>
+                      </Field>
+                    </div>
+                    <Separator />
+                    <Field orientation="horizontal">
+                      <FieldContent>
+                        <FieldLabel htmlFor="card-payment-enabled" className="text-base">
+                          Accept card payments
+                        </FieldLabel>
+                        <FieldDescription>
+                          Turn card off if this pharmacy has no card terminal — the Card button is
+                          then hidden at checkout and card sales are rejected.
+                        </FieldDescription>
+                      </FieldContent>
+                      <Switch
+                        id="card-payment-enabled"
+                        checked={localSettings.card_payment_enabled !== '0'}
+                        onCheckedChange={(on) =>
+                          handleChange('card_payment_enabled', on ? '1' : '0')
+                        }
+                      />
+                    </Field>
+                  </FieldGroup>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-lg">Receipt</CardTitle>
+                  <CardDescription className="text-base">
+                    Customize receipt appearance
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <Field>
+                    <FieldLabel htmlFor="receipt-footer">Receipt Footer Message</FieldLabel>
+                    <Input
+                      id="receipt-footer"
+                      value={localSettings.receipt_footer}
+                      onChange={(e) => handleChange('receipt_footer', e.target.value)}
+                      placeholder="Thank you for your purchase!"
                     />
                   </Field>
-                </FieldGroup>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-lg">Receipt</CardTitle>
-                <CardDescription className="text-base">
-                  Customize receipt appearance
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <Field>
-                  <FieldLabel htmlFor="receipt-footer">Receipt Footer Message</FieldLabel>
-                  <Input
-                    id="receipt-footer"
-                    value={localSettings.receipt_footer}
-                    onChange={(e) => handleChange('receipt_footer', e.target.value)}
-                    placeholder="Thank you for your purchase!"
-                  />
-                </Field>
-              </CardContent>
-            </Card>
+                </CardContent>
+              </Card>
+            </div>
           </div>
         </TabsContent>
 
@@ -811,7 +870,7 @@ export function SettingsPage(): React.JSX.Element {
 
         {/* ── Backup Tab ───────────────────────────────────────────── */}
         <TabsContent value="backup" className={TAB_CONTENT_CLASS}>
-          <div className="flex max-w-3xl flex-col gap-6">
+          <div className={CARD_GRID_CLASS}>
             {/* Manual Backup */}
             <Card>
               <CardHeader>
@@ -834,6 +893,16 @@ export function SettingsPage(): React.JSX.Element {
                     <strong> different</strong> machine you need the recovery key below — write it
                     down and keep it somewhere other than this computer.
                   </p>
+                  {schedulerStatus.recoveryKeyReplaced && (
+                    <Alert className="border-warning/40 bg-warning-muted">
+                      <AlertCircle className="text-warning" />
+                      <AlertDescription className="text-base text-foreground">
+                        This computer has a new recovery key, because the old one could not be read
+                        here. Write the new key down now. Keep the old key too: older backups still
+                        need it.
+                      </AlertDescription>
+                    </Alert>
+                  )}
                   {recoveryKey ? (
                     <div className="space-y-3">
                       <p className="break-all rounded-lg border bg-background p-3 font-mono text-lg font-bold tracking-wider">
@@ -858,8 +927,9 @@ export function SettingsPage(): React.JSX.Element {
               </CardContent>
             </Card>
 
-            {/* Local Backups List */}
-            <Card>
+            {/* Local Backups List — the right-hand column on a wide screen, since
+                it is the one that grows. */}
+            <Card className="@5xl:col-start-2 @5xl:row-span-2 @5xl:row-start-1">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-lg">
                   <Database className="size-5" />
@@ -875,7 +945,11 @@ export function SettingsPage(): React.JSX.Element {
                   </Button>
                 </CardAction>
               </CardHeader>
-              <CardContent>
+              <CardContent className="space-y-4">
+                <Button variant="outline" onClick={handleRestoreFromFile} disabled={backupBusy}>
+                  <FolderOpen />
+                  Restore from file…
+                </Button>
                 {localBackups.length === 0 ? (
                   <Empty className="border p-8">
                     <EmptyHeader>
@@ -892,12 +966,12 @@ export function SettingsPage(): React.JSX.Element {
                   <ItemGroup className="gap-2">
                     {localBackups.map((backup) => (
                       <Item key={backup.path} variant="outline" role="listitem">
-                        <ItemContent className="min-w-0">
+                        <ItemContent className="min-w-0 basis-full">
                           <ItemTitle className="w-full truncate text-base">
                             {backup.path.split(/[\\/]/).pop()}
                           </ItemTitle>
                           <ItemDescription className="text-sm">
-                            {new Date(backup.timestamp).toLocaleString()} •{' '}
+                            {formatDisplayDateTime(backup.timestamp)} •{' '}
                             {(backup.size / 1024 / 1024).toFixed(2)} MB
                             {!backup.valid && (
                               <span className="text-destructive">
@@ -907,7 +981,15 @@ export function SettingsPage(): React.JSX.Element {
                             )}
                           </ItemDescription>
                         </ItemContent>
-                        <ItemActions className="gap-3">
+                        <ItemActions className="flex-wrap gap-3">
+                          <Button
+                            variant="outline"
+                            onClick={() => handleCopyBackup(backup.path)}
+                            disabled={backupBusy || !backup.valid}
+                          >
+                            <Usb />
+                            Copy to USB / folder…
+                          </Button>
                           <Button
                             variant="outline"
                             onClick={() => openRestoreDialog(backup.path)}
@@ -959,13 +1041,13 @@ export function SettingsPage(): React.JSX.Element {
                     </FieldLabel>
                     {schedulerStatus.running && schedulerStatus.nextRun && (
                       <FieldDescription>
-                        Next backup: {new Date(schedulerStatus.nextRun).toLocaleString()}
+                        Next backup: {formatDisplayDateTime(schedulerStatus.nextRun)}
                       </FieldDescription>
                     )}
                     <FieldDescription>
                       Last backup:{' '}
                       {schedulerStatus.lastBackup
-                        ? new Date(schedulerStatus.lastBackup).toLocaleString()
+                        ? formatDisplayDateTime(schedulerStatus.lastBackup)
                         : 'never'}
                     </FieldDescription>
                   </FieldContent>
@@ -1109,6 +1191,7 @@ export function SettingsPage(): React.JSX.Element {
               restart immediately afterwards. Your current database is saved as a
               &ldquo;pre-restore&rdquo; backup first.
             </DialogDescription>
+            <p className="text-sm font-medium break-all">{restoreTarget?.split(/[\\/]/).pop()}</p>
           </DialogHeader>
           <Field data-invalid={Boolean(restoreError)}>
             <FieldLabel htmlFor="restore-password">

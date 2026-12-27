@@ -38,9 +38,10 @@ Files: `src/main/services/ai/gemini.ts`, `insights.ts`; IPC `src/main/ipc/ai-han
 
 ## Backups
 
-Files: `src/main/services/backup/{database-backup,encryption,google-drive,scheduler}.ts`; IPC `backup-handlers.ts`.
+Files: `src/main/services/backup/`; IPC `backup-handlers.ts`.
 
-- **Local**: database backed up (archiver/zip) with **password-based encryption** (`encryption.ts`, password from setting `backup_password`); restore via `extract-zip`; list/delete local backups
+- **Local**: a daily encrypted copy of the database in a zip. The recovery key is generated, kept protected on the till, and shown in Settings to be written down (`recovery-key.ts`). Restore checks the backup first, keeps the current data, then swaps the file (`restore.ts`)
+- **USB**: copy a backup out, or restore from one copied in (`transfer.ts`)
 - **Google Drive**: `googleapis` Drive v3 with an OAuth2 client; token persisted in setting `google_drive_token`; backups uploaded into a named app folder (created if missing); list/download/delete supported
 - **Scheduler**: `node-schedule` job controlled by settings `backup_enabled` / `backup_frequency` / `backup_time`; records `last_backup_time`; uploads to Drive when a token is configured
 

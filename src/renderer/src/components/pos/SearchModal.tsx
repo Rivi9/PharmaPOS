@@ -24,7 +24,11 @@ interface SearchModalProps {
   open: boolean
   onClose: () => void
   onSelect: (product: Product) => void
-  initialQuery?: string
+  /**
+   * Text to search for. A new object replaces what is in the box, even when the
+   * text is the same: a code scanned twice is searched for twice.
+   */
+  search: { query: string }
 }
 
 /**
@@ -35,7 +39,7 @@ export function SearchModal({
   open,
   onClose,
   onSelect,
-  initialQuery
+  search
 }: SearchModalProps): React.JSX.Element {
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<Product[]>([])
@@ -43,15 +47,15 @@ export function SearchModal({
   const [loading, setLoading] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  // Focus input when modal opens; pre-fill query if provided
+  // Focus input when modal opens or is handed a scanned code; pre-fill the query
   useEffect(() => {
     if (open) {
       setTimeout(() => inputRef.current?.focus(), 50)
-      setQuery(initialQuery ?? '')
+      setQuery(search.query)
       setResults([])
       setAnswered(null)
     }
-  }, [open, initialQuery])
+  }, [open, search])
 
   // Same staleness guard as ProductEntry (M3): a response for an older query
   // must never replace the results for the current one.

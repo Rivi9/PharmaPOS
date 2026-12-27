@@ -8,6 +8,8 @@ export interface Product {
   is_active: number
   total_stock?: number
   nearest_expiry?: string | null
+  /** Units sold in the last 7 days; only the quick items carry it. */
+  sales_7d?: number
 }
 
 export interface CartItem {

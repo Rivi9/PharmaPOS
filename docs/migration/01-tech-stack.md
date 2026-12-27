@@ -24,7 +24,7 @@
 | Error tracking | @sentry/electron | ^6.6.0 |
 | AI | @google/generative-ai (model `gemini-pro`) | ^0.24.1 |
 | Google Drive | googleapis (Drive v3, OAuth2) | ^171.2.0 |
-| Archiving (backups) | archiver + extract-zip | ^4.0.2 / ^2.0.1 |
+| Archiving (backups) | archiver (read back by `backup/archive.ts`) | ^4.0.2 |
 | CSV | csv-parse + csv-stringify | ^6.x |
 | Excel import | read-excel-file | ^6.0.1 |
 | PDF reports | jspdf + jspdf-autotable | ^4.2.0 / ^5.0.7 |

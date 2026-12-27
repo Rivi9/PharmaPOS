@@ -119,7 +119,10 @@ export function UserFormModal({
 
   return (
     <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain sm:max-w-lg"
+        keepOpenOnOutsideClick
+      >
         <DialogHeader>
           <DialogTitle className="text-xl">{user ? 'Edit User' : 'Create User'}</DialogTitle>
           <DialogDescription className="text-base">

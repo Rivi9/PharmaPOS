@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { createColumnHelper, getCoreRowModel, useReactTable } from '@tanstack/react-table'
 import { Button } from '@renderer/components/ui/button'
 import { Badge } from '@renderer/components/ui/badge'
-import { Pencil, Trash2, Truck } from 'lucide-react'
+import { Pencil, RotateCcw, Trash2, Truck } from 'lucide-react'
 import type { Supplier } from '@renderer/stores/inventoryStore'
 import { InventoryDataTable } from './data-table'
 
@@ -12,6 +12,7 @@ interface SuppliersTableProps {
   suppliers: Supplier[]
   onEdit: (supplier: Supplier) => void
   onDelete: (supplier: Supplier) => void
+  onReactivate: (supplier: Supplier) => void
   /** A search is active — the empty state should say "no match". */
   searching?: boolean
 }
@@ -20,6 +21,7 @@ export function SuppliersTable({
   suppliers,
   onEdit,
   onDelete,
+  onReactivate,
   searching
 }: SuppliersTableProps): React.JSX.Element {
   const columns = useMemo(
@@ -78,19 +80,30 @@ export function SuppliersTable({
             >
               <Pencil className="size-5" />
             </Button>
-            <Button
-              variant="destructive"
-              size="icon"
-              onClick={() => onDelete(info.row.original)}
-              aria-label="Deactivate supplier"
-            >
-              <Trash2 className="size-5" />
-            </Button>
+            {info.row.original.is_active ? (
+              <Button
+                variant="destructive"
+                size="icon"
+                onClick={() => onDelete(info.row.original)}
+                aria-label="Deactivate supplier"
+              >
+                <Trash2 className="size-5" />
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => onReactivate(info.row.original)}
+                aria-label="Reactivate supplier"
+              >
+                <RotateCcw className="size-5" />
+              </Button>
+            )}
           </div>
         )
       })
     ],
-    [onEdit, onDelete]
+    [onEdit, onDelete, onReactivate]
   )
 
   const table = useReactTable({

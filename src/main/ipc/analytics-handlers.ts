@@ -2,6 +2,7 @@ import { ipcMain } from 'electron'
 import { IPC_CHANNELS } from './channels'
 import { withPermission } from './middleware'
 import { aggregateDailySales, runIncrementalAggregation } from '../services/analytics/aggregation'
+import { rollupReady } from '../services/analytics/rollup-upgrade'
 import {
   getDailyMetrics,
   getPeriodMetrics,
@@ -16,12 +17,23 @@ import {
   generateProfitLossReport
 } from '../services/analytics/reports'
 
+/**
+ * For figures read from product_sales_daily: right after an update it may still be
+ * being rebuilt, and half of it under the old rules is worse than a short wait.
+ */
+async function fromRollup<T>(read: () => T): Promise<T> {
+  await rollupReady()
+  return read()
+}
+
 export function registerAnalyticsHandlers(): void {
   // Dashboard queries — reports:view
   ipcMain.handle(
     IPC_CHANNELS.ANALYTICS_DAILY_METRICS,
     (_event, { date }: { date: string }) => {
-      return withPermission(_event, 'reports:view', () => getDailyMetrics(date))
+      return withPermission(_event, 'reports:view', () =>
+        fromRollup(() => getDailyMetrics(date))
+      )
     }
   )
 
@@ -31,7 +43,9 @@ export function registerAnalyticsHandlers(): void {
       _event,
       { startDate, endDate }: { startDate: string; endDate: string }
     ) => {
-      return withPermission(_event, 'reports:view', () => getPeriodMetrics(startDate, endDate))
+      return withPermission(_event, 'reports:view', () =>
+        fromRollup(() => getPeriodMetrics(startDate, endDate))
+      )
     }
   )
 
@@ -45,7 +59,9 @@ export function registerAnalyticsHandlers(): void {
         limit
       }: { startDate: string; endDate: string; limit?: number }
     ) => {
-      return withPermission(_event, 'reports:view', () => getTopProducts(startDate, endDate, limit))
+      return withPermission(_event, 'reports:view', () =>
+        fromRollup(() => getTopProducts(startDate, endDate, limit))
+      )
     }
   )
 
@@ -55,7 +71,9 @@ export function registerAnalyticsHandlers(): void {
       _event,
       { startDate, endDate }: { startDate: string; endDate: string }
     ) => {
-      return withPermission(_event, 'reports:view', () => getCategoryBreakdown(startDate, endDate))
+      return withPermission(_event, 'reports:view', () =>
+        fromRollup(() => getCategoryBreakdown(startDate, endDate))
+      )
     }
   )
 
@@ -114,7 +132,7 @@ export function registerAnalyticsHandlers(): void {
       { startDate, endDate }: { startDate: string; endDate: string }
     ) => {
       return withPermission(_event, 'reports:generate', () =>
-        generateProfitLossReport(startDate, endDate)
+        fromRollup(() => generateProfitLossReport(startDate, endDate))
       )
     }
   )

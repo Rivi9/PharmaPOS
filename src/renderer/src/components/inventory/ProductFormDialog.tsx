@@ -22,6 +22,7 @@ import {
 } from '@renderer/components/ui/field'
 import { Alert, AlertDescription } from '@renderer/components/ui/alert'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { Switch } from '@renderer/components/ui/switch'
 import {
   Select,
   SelectContent,
@@ -29,6 +30,7 @@ import {
   SelectTrigger,
   SelectValue
 } from '@renderer/components/ui/select'
+import { enterMovesToNextField } from './enter-to-next'
 import { FormNumberInput } from './form-controls'
 import type { Product, Category, Supplier } from '@renderer/stores/inventoryStore'
 
@@ -41,12 +43,6 @@ const productSchema = z.object({
   supplier_id: z.string().optional(),
   cost_price: z.number({ error: 'Enter the cost price' }).min(0, 'Cost price must be positive'),
   unit_price: z.number({ error: 'Enter the unit price' }).min(0, 'Unit price must be positive'),
-  tax_rate: z
-    .number({ error: 'Enter a tax rate (0 for none)' })
-    .min(0, 'Tax rate cannot be negative')
-    .max(100, 'Tax rate cannot be over 100%')
-    .optional(),
-  is_tax_inclusive: z.number().optional(),
   reorder_level: z
     .number({ error: 'Enter a reorder level' })
     .int('Whole numbers only')
@@ -73,7 +69,24 @@ interface ProductFormDialogProps {
   suppliers: Supplier[]
 }
 
-type NumberFieldName = 'cost_price' | 'unit_price' | 'tax_rate' | 'reorder_level' | 'reorder_qty'
+type NumberFieldName = 'cost_price' | 'unit_price' | 'reorder_level' | 'reorder_qty'
+
+/** Select items cannot have an empty value, so "no category/supplier" needs one. */
+const NONE = '__none'
+
+const NEW_PRODUCT: Partial<ProductFormData> = {
+  name: '',
+  generic_name: '',
+  barcode: '',
+  sku: '',
+  category_id: '',
+  supplier_id: '',
+  reorder_level: 10,
+  reorder_qty: 50,
+  unit: 'piece',
+  track_expiry: 1,
+  is_active: 1
+}
 
 export function ProductFormDialog({
   open,
@@ -93,50 +106,43 @@ export function ProductFormDialog({
     formState: { errors, isSubmitting }
   } = useForm<ProductFormData>({
     resolver: zodResolver(productSchema),
-    defaultValues: {
-      tax_rate: 0,
-      is_tax_inclusive: 1,
-      reorder_level: 10,
-      reorder_qty: 50,
-      unit: 'piece',
-      track_expiry: 1,
-      is_active: 1
-    }
+    defaultValues: NEW_PRODUCT
   })
 
+  const [submitError, setSubmitError] = useState('')
+
+  // Reset on every open, so values abandoned with Cancel and the old error do
+  // not come back.
   useEffect(() => {
+    if (!open) return
     if (product) {
+      // Optional columns are NULL in the database (imported products have no
+      // SKU). Left as null they failed validation and Update did nothing.
       reset({
         name: product.name,
-        generic_name: product.generic_name || '',
-        barcode: product.barcode || '',
-        sku: product.sku,
-        category_id: product.category_id || '',
-        supplier_id: product.supplier_id || '',
-        cost_price: product.cost_price,
-        unit_price: product.unit_price,
-        tax_rate: product.tax_rate,
-        is_tax_inclusive: product.is_tax_inclusive,
-        reorder_level: product.reorder_level,
-        reorder_qty: product.reorder_qty,
-        unit: product.unit,
-        track_expiry: product.track_expiry,
-        is_active: product.is_active
+        generic_name: product.generic_name ?? '',
+        barcode: product.barcode ?? '',
+        sku: product.sku ?? '',
+        category_id: product.category_id ?? '',
+        supplier_id: product.supplier_id ?? '',
+        cost_price: product.cost_price ?? 0,
+        unit_price: product.unit_price ?? 0,
+        reorder_level: product.reorder_level ?? 10,
+        reorder_qty: product.reorder_qty ?? 50,
+        unit: product.unit ?? 'piece',
+        track_expiry: product.track_expiry ?? 1,
+        is_active: product.is_active ?? 1
       })
     } else {
-      reset({
-        tax_rate: 0,
-        is_tax_inclusive: 1,
-        reorder_level: 10,
-        reorder_qty: 50,
-        unit: 'piece',
-        track_expiry: 1,
-        is_active: 1
-      })
+      reset(NEW_PRODUCT)
     }
-  }, [product, reset])
+  }, [open, product, reset])
 
-  const [submitError, setSubmitError] = useState('')
+  // The error belongs to this opening of the form; the next one starts clean.
+  const close = (): void => {
+    setSubmitError('')
+    onClose()
+  }
 
   const handleFormSubmit = async (data: ProductFormData): Promise<void> => {
     setSubmitError('')
@@ -147,13 +153,29 @@ export function ProductFormDialog({
       // unconditionally, so a duplicate barcode blanked everything
       // with no message shown anywhere.
       setSubmitError((err as Error)?.message || 'Could not save')
-      return
     }
-    reset()
   }
+
+  // A failed submit is never silent, even when the bad field is scrolled away.
+  const handleInvalid = (): void => setSubmitError('Not saved. Check the highlighted fields.')
 
   const categoryId = watch('category_id')
   const supplierId = watch('supplier_id')
+  const trackExpiry = watch('track_expiry')
+  // Deactivated suppliers are not new choices, but an existing value still shows.
+  const supplierChoices = suppliers.filter((s) => s.is_active || s.id === product?.supplier_id)
+
+  const textField = (
+    name: 'name' | 'generic_name' | 'sku' | 'barcode' | 'unit',
+    label: React.ReactNode,
+    props: React.ComponentProps<typeof Input> = {}
+  ): React.JSX.Element => (
+    <Field data-invalid={!!errors[name]}>
+      <FieldLabel htmlFor={name}>{label}</FieldLabel>
+      <Input id={name} aria-invalid={!!errors[name]} {...props} {...register(name)} />
+      <FieldError errors={[errors[name]]} />
+    </Field>
+  )
 
   const numberField = (
     name: NumberFieldName,
@@ -186,8 +208,11 @@ export function ProductFormDialog({
   const required = <span className="text-destructive">*</span>
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-3xl">
+    <Dialog open={open} onOpenChange={close}>
+      <DialogContent
+        className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-3xl"
+        keepOpenOnOutsideClick
+      >
         <DialogHeader className="border-b p-6 pr-16">
           <DialogTitle className="text-xl font-semibold">
             {product ? 'Edit Product' : 'Add New Product'}
@@ -200,7 +225,7 @@ export function ProductFormDialog({
         </DialogHeader>
 
         <form
-          onSubmit={handleSubmit(handleFormSubmit)}
+          onSubmit={handleSubmit(handleFormSubmit, handleInvalid)}
           className="flex min-h-0 flex-1 flex-col"
           noValidate
         >
@@ -209,86 +234,90 @@ export function ProductFormDialog({
               <FieldSet>
                 <FieldLegend>Product</FieldLegend>
                 <div className="grid grid-cols-2 gap-5">
-                  <Field data-invalid={!!errors.name}>
-                    <FieldLabel htmlFor="name">Product Name {required}</FieldLabel>
-                    <Input id="name" aria-invalid={!!errors.name} {...register('name')} />
-                    <FieldError errors={[errors.name]} />
-                  </Field>
+                  {textField('name', <>Product Name {required}</>)}
+                  {textField('generic_name', 'Generic Name')}
+                  {textField('sku', 'SKU', { autoComplete: 'off' })}
+                  {textField('barcode', 'Barcode', {
+                    autoComplete: 'off',
+                    onKeyDown: enterMovesToNextField
+                  })}
 
-                  <Field>
-                    <FieldLabel htmlFor="generic_name">Generic Name</FieldLabel>
-                    <Input id="generic_name" {...register('generic_name')} />
-                  </Field>
-
-                  <Field>
-                    <FieldLabel htmlFor="sku">SKU</FieldLabel>
-                    <Input id="sku" autoComplete="off" {...register('sku')} />
-                  </Field>
-
-                  <Field>
-                    <FieldLabel htmlFor="barcode">Barcode</FieldLabel>
-                    <Input id="barcode" autoComplete="off" {...register('barcode')} />
-                  </Field>
-
-                  <Field>
+                  <Field data-invalid={!!errors.category_id}>
                     <FieldLabel htmlFor="category_id">Category</FieldLabel>
                     <Select
-                      value={categoryId}
-                      onValueChange={(value) => setValue('category_id', value)}
+                      value={categoryId || NONE}
+                      onValueChange={(value) =>
+                        setValue('category_id', value === NONE ? '' : value)
+                      }
                     >
                       <SelectTrigger id="category_id" className="w-full">
-                        <SelectValue placeholder="Select category" />
+                        <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {categories.map((cat) => (
-                          <SelectItem key={cat.id} value={cat.id}>
-                            {cat.name}
+                        <SelectItem value={NONE}>None</SelectItem>
+                        {categories.map((item) => (
+                          <SelectItem key={item.id} value={item.id}>
+                            {item.name}
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
+                    <FieldError errors={[errors.category_id]} />
                   </Field>
 
-                  <Field>
+                  <Field data-invalid={!!errors.supplier_id}>
                     <FieldLabel htmlFor="supplier_id">Supplier</FieldLabel>
                     <Select
-                      value={supplierId}
-                      onValueChange={(value) => setValue('supplier_id', value)}
+                      value={supplierId || NONE}
+                      onValueChange={(value) =>
+                        setValue('supplier_id', value === NONE ? '' : value)
+                      }
                     >
                       <SelectTrigger id="supplier_id" className="w-full">
-                        <SelectValue placeholder="Select supplier" />
+                        <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {suppliers.map((sup) => (
-                          <SelectItem key={sup.id} value={sup.id}>
-                            {sup.name}
+                        <SelectItem value={NONE}>None</SelectItem>
+                        {supplierChoices.map((item) => (
+                          <SelectItem key={item.id} value={item.id}>
+                            {item.name}
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
+                    <FieldError errors={[errors.supplier_id]} />
                   </Field>
                 </div>
               </FieldSet>
 
               <FieldSet>
                 <FieldLegend>Pricing</FieldLegend>
-                <div className="grid grid-cols-3 gap-5">
+                {/* No per-product tax rate: VAT is one shop-wide rate, set in
+                    Settings, and prices are entered VAT-inclusive. */}
+                <div className="grid grid-cols-2 gap-5">
                   {numberField('cost_price', <>Cost Price (Rs.) {required}</>, { decimal: true })}
                   {numberField('unit_price', <>Unit Price (Rs.) {required}</>, { decimal: true })}
-                  {numberField('tax_rate', 'Tax Rate (%)', { decimal: true })}
                 </div>
               </FieldSet>
 
               <FieldSet>
                 <FieldLegend>Stock</FieldLegend>
                 <div className="grid grid-cols-3 gap-5">
-                  <Field>
-                    <FieldLabel htmlFor="unit">Unit</FieldLabel>
-                    <Input id="unit" {...register('unit')} placeholder="e.g., piece, box, bottle" />
-                  </Field>
+                  {textField('unit', 'Unit', { placeholder: 'e.g., piece, box, bottle' })}
                   {numberField('reorder_level', 'Reorder Level')}
                   {numberField('reorder_qty', 'Reorder Quantity')}
                 </div>
+                <Field orientation="horizontal">
+                  <Switch
+                    id="track_expiry"
+                    checked={trackExpiry !== 0}
+                    onCheckedChange={(on) => setValue('track_expiry', on ? 1 : 0)}
+                  />
+                  <FieldLabel htmlFor="track_expiry" className="min-h-12 items-center">
+                    Track expiry
+                  </FieldLabel>
+                  <FieldError errors={[errors.track_expiry]} />
+                </Field>
               </FieldSet>
 
               {submitError && (
@@ -302,7 +331,7 @@ export function ProductFormDialog({
           </div>
 
           <DialogFooter className="border-t p-4 sm:justify-end">
-            <Button type="button" variant="outline" size="lg" onClick={onClose}>
+            <Button type="button" variant="outline" size="lg" onClick={close}>
               Cancel
             </Button>
             <Button type="submit" size="lg" className="min-w-44" disabled={isSubmitting}>

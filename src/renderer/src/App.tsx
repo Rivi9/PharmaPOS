@@ -5,7 +5,7 @@ import { useSettingsStore } from './stores/settingsStore'
 import { MainLayout } from './components/layout'
 import { LoginPage } from './pages/LoginPage'
 import { SetupWizardPage } from './pages/SetupWizardPage'
-import { UpdateNotification } from './components/UpdateNotification'
+import { useUpdateStatus } from './stores/updateStore'
 import { StartShiftModal } from './components/pos/StartShiftModal'
 import { EndShiftModal } from './components/pos/EndShiftModal'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -16,6 +16,8 @@ import { useSystemThemeSync } from './hooks/useTheme'
 
 function App(): React.JSX.Element {
   useSystemThemeSync()
+  // Listens from the start; the header shows what has come in once someone is in.
+  useUpdateStatus()
   return (
     <TooltipProvider delayDuration={400}>
       <AppScreens />
@@ -49,7 +51,7 @@ function AppScreens(): React.JSX.Element {
     /**
      * Recover the session after a reload (L7).
      *
-     * Ctrl+R — the default Electron menu is still installed — wiped the auth
+     * Ctrl+R in development, or the page reloading after a crash, wiped the auth
      * store and dropped the cashier at the login screen mid-sale, with a
      * part-rung basket. The main-process session survives a reload because it is
      * keyed to the webContents, so it is asked rather than assumed, and the open
@@ -105,42 +107,18 @@ function AppScreens(): React.JSX.Element {
 
   if (isFirstRun === null) {
     return (
-      <>
-        <div className="flex min-h-screen items-center justify-center bg-canvas text-muted-foreground">
-          <Spinner className="size-8" />
-        </div>
-        <UpdateNotification />
-      </>
+      <div className="flex min-h-screen items-center justify-center bg-canvas text-muted-foreground">
+        <Spinner className="size-8" />
+      </div>
     )
   }
 
-  if (isFirstRun) {
-    return (
-      <>
-        <SetupWizardPage />
-        <UpdateNotification />
-      </>
-    )
-  }
+  if (isFirstRun) return <SetupWizardPage />
 
-  if (!isAuthenticated) {
-    return (
-      <>
-        <LoginPage />
-        <UpdateNotification />
-      </>
-    )
-  }
+  if (!isAuthenticated) return <LoginPage />
 
   // Authenticated but no active shift — show shift start screen
-  if (!currentShift) {
-    return (
-      <>
-        <StartShiftModal />
-        <UpdateNotification />
-      </>
-    )
-  }
+  if (!currentShift) return <StartShiftModal />
 
   return (
     <>
@@ -152,7 +130,6 @@ function AppScreens(): React.JSX.Element {
         onClose={handleEndShiftClose}
         onShiftEnded={handleShiftEnded}
       />
-      <UpdateNotification />
     </>
   )
 }

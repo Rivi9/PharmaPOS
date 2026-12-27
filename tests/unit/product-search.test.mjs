@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/explicit-function-return-type -- plain .mjs, no annotations */
 // Unit test for the till's product search ranking.
 //
 // Run with:  npm run test:search
@@ -152,6 +153,69 @@ check(
 
 console.log('\nLimit')
 check('limit caps the rows', search('a', 3).length, 3)
+
+console.log('\nPrice, stock and expiry come from the batches that can be sold')
+{
+  const local = (days) => {
+    const d = new Date()
+    d.setDate(d.getDate() + days)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }
+  // [quantity, selling price, days to expiry | null, received]
+  const quote = (name, batches) => {
+    const id = 'q-' + name
+    insP.run(id, null, null, name, null, 100, 1)
+    batches.forEach(([qty, price, days, received = '2026-01-01'], i) =>
+      insB.run(`${id}-${i}`, id, qty, price, days === null ? null : local(days), received)
+    )
+    const built = productSearchQuery(name, { limit: 1 })
+    const [row] = db.prepare(built.sql).all(...built.params)
+    return [row.batch_unit_price, row.total_stock, row.nearest_expiry]
+  }
+
+  check(
+    'the first batch has no price: the product price, not a later batch at 150',
+    quote('Unpricedfirst', [
+      [5, null, 100],
+      [5, 150, 300]
+    ]),
+    [100, 10, local(100)]
+  )
+  check(
+    'the first batch has its own price',
+    quote('Pricedfirst', [
+      [5, 120, 100],
+      [5, null, 300]
+    ]),
+    [120, 10, local(100)]
+  )
+  check(
+    'an expired leftover sets neither the price nor the expiry',
+    quote('Leftover', [
+      [3, 80, -40],
+      [5, 110, 12]
+    ]),
+    [110, 5, local(12)]
+  )
+  check('stock is sellable on its expiry date', quote('Today', [[4, 90, 0]]), [90, 4, local(0)])
+  check('only expired stock: none to sell, no date', quote('Gone', [[4, 90, -1]]), [100, 0, null])
+  check(
+    'an empty batch is not next in line',
+    quote('Soldout', [
+      [0, 70, 5],
+      [6, 95, 60]
+    ]),
+    [95, 6, local(60)]
+  )
+  check(
+    'undated stock goes last',
+    quote('Undated', [
+      [2, 60, null],
+      [2, 65, 200]
+    ]),
+    [65, 4, local(200)]
+  )
+}
 
 console.log(`\n${pass} passed, ${failures.length} failed`)
 fs.rmSync(work, { recursive: true, force: true })

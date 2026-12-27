@@ -1,4 +1,5 @@
-// Unit test for the OCPD-LED8 pole display formatter.
+/* eslint-disable @typescript-eslint/explicit-function-return-type -- plain .mjs, no annotations */
+// Unit test for the OCPD-LED8 pole display: the formatter, and reconnecting.
 //
 // Run with:  npm run test:pole
 //
@@ -7,14 +8,19 @@
 // over-long string is either truncated by the panel or ignored — either way the
 // customer is shown a number that is not the price.
 //
-// esbuild (already present via Vite) bundles the module with `serialport` and the
-// logger stubbed, so this runs on plain Node with no native modules.
+// The second half drives the reconnect with a fake serial port and a fake clock: a
+// knocked cable used to leave the panel dark until someone opened Settings.
+//
+// esbuild (already present via Vite) bundles the module with `serialport`, the
+// database and the logger stubbed, so this runs on plain Node with no native modules.
 
 import { execFileSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -36,6 +42,7 @@ execFileSync(
     // Stubbed: the real serialport is a native module, and nothing here opens a port.
     '--external:serialport',
     '--external:./logging/logger',
+    '--external:./database',
     `--outfile=${outFile}`
   ],
   { stdio: ['ignore', 'ignore', 'inherit'] }
@@ -44,11 +51,13 @@ execFileSync(
 fs.mkdirSync(path.join(work, 'logging'), { recursive: true })
 fs.writeFileSync(
   path.join(work, 'logging', 'logger.js'),
-  'exports.logInfo=()=>{};exports.logError=()=>{}\n'
+  'exports.logInfo=(...a)=>globalThis.__log.push(a);exports.logError=exports.logInfo\n'
 )
 fs.writeFileSync(
-  path.join(work, 'node_modules_stub.js'),
-  'module.exports = { SerialPort: class {} }\n'
+  path.join(work, 'database.js'),
+  `exports.getDatabase = () => ({
+    prepare: () => ({ get: (key) => ({ value: globalThis.__settings[key] ?? null }) })
+  })\n`
 )
 // `serialport` is resolved from node_modules; point it at the stub via a local dir.
 const nm = path.join(work, 'node_modules', 'serialport')
@@ -57,10 +66,63 @@ fs.writeFileSync(
   path.join(nm, 'package.json'),
   JSON.stringify({ name: 'serialport', main: 'index.js' })
 )
-fs.writeFileSync(path.join(nm, 'index.js'), 'exports.SerialPort = class {}\n')
+fs.writeFileSync(path.join(nm, 'index.js'), 'exports.SerialPort = globalThis.__FakePort\n')
+
+globalThis.__log = []
+globalThis.__settings = {}
+
+/** The adapters plugged in at the moment, by port name. */
+const plugged = new Set()
+/** Every port object ever made, in order. */
+const ports = []
+
+/** Behaves as serialport 13 does: opens and closes later, never inside the call. */
+globalThis.__FakePort = class extends EventEmitter {
+  isOpen = false
+  reading = false
+  written = []
+  constructor({ path: name, baudRate }, onOpen) {
+    super()
+    this.name = name
+    this.baudRate = baudRate
+    ports.push(this)
+    queueMicrotask(() => {
+      if (!plugged.has(name)) return onOpen(new Error(`Opening ${name}: File not found`))
+      if (ports.some((p) => p !== this && p.isOpen && p.name === name)) {
+        return onOpen(new Error(`Opening ${name}: Access denied`))
+      }
+      this.isOpen = true
+      onOpen(null)
+    })
+  }
+  write(bytes, done) {
+    this.written.push(bytes.toString('latin1'))
+    done?.(null)
+  }
+  resume() {
+    this.reading = true
+  }
+  close(done) {
+    this.isOpen = false
+    queueMicrotask(() => {
+      this.emit('close', null)
+      done?.(null)
+    })
+  }
+  destroy() {
+    this.isOpen = false
+  }
+  /** The adapter is pulled out: the pending read fails and the port closes itself. */
+  unplug() {
+    plugged.delete(this.name)
+    this.isOpen = false
+    this.emit('close', new Error('Reading from COM port: Operation aborted'))
+  }
+}
 
 const require_ = createRequire(path.join(work, 'x.js'))
-const { formatForDisplay } = require_('./pole-display.js')
+const { formatForDisplay, openDisplay, closeDisplay, isConnected, getStatus } =
+  require_('./pole-display.js')
 
 let pass = 0
 const failures = []
@@ -99,6 +161,123 @@ for (const value of [0, 25.5, 999999.99, 1000000, 123456789, NaN]) {
 
 console.log('\nNegative change (a refund handed back) still renders')
 check('-45.5', formatForDisplay(-45.5), '-45.50')
+
+// ── Reconnecting ──────────────────────────────────────────────────────────────
+
+mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+/** Let the promises settle, then move the clock on, then let them settle again. */
+const settle = async () => {
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+}
+const after = async (ms) => {
+  await settle()
+  mock.timers.tick(ms)
+  await settle()
+}
+const live = () => ports.at(-1)
+
+console.log('\nA knocked cable comes back by itself')
+globalThis.__settings = { display_port: 'COM3', display_baud_rate: '1200' }
+plugged.add('COM3')
+await openDisplay('COM3', 1200)
+check('connected', isConnected(), true)
+check('reads, so a pulled cable is noticed without waiting for a scan', live().reading, true)
+
+await after(60_000)
+globalThis.__log = []
+live().unplug()
+check('knows it is gone', isConnected(), false)
+await after(60 * 60_000)
+await after(60 * 60_000)
+await after(60 * 60_000)
+check('one line in the log, however long it is away', globalThis.__log.length, 1)
+check('still not connected', isConnected(), false)
+
+plugged.add('COM3')
+await after(30_000)
+check('reconnected within 30 seconds of being plugged in', isConnected(), true)
+check('at the saved baud rate', getStatus().baudRate, 1200)
+check('and says so once', globalThis.__log.length, 2)
+check('the panel starts from 0.00, not a stale total', live().written.length, 1)
+
+console.log('\nThe wait grows: 2, 5, 10, then 30 seconds')
+await after(60_000)
+live().unplug()
+const before = ports.length
+for (const [ms, attempts] of [
+  [1_999, 0],
+  [1, 1],
+  [4_999, 1],
+  [1, 2],
+  [10_000, 3],
+  [29_999, 3],
+  [1, 4],
+  [30_000, 5]
+]) {
+  await after(ms)
+  check(`${attempts} tries`, ports.length - before, attempts)
+}
+
+console.log('\nAn error that leaves the port open does not lock us out of it')
+plugged.add('COM3')
+await after(30_000)
+await after(60_000)
+const stuck = live()
+stuck.emit('error', new Error('Unknown error code 22'))
+check('our own handle is closed', stuck.isOpen, false)
+await after(2_000)
+check('so the retry can open the port', isConnected(), true)
+
+console.log('\nA loose plug that keeps dropping backs off, and is logged once')
+await after(60_000)
+globalThis.__log = []
+const firstDrop = ports.length
+for (let i = 0; i < 100; i++) {
+  if (isConnected()) {
+    live().unplug()
+    plugged.add('COM3')
+  }
+  await after(5_000)
+}
+check('tries in 500 seconds', ports.length - firstDrop <= 20, true)
+check('lines in the log', globalThis.__log.length <= 3, true)
+await after(60_000)
+check('and it still ends up connected', isConnected(), true)
+
+console.log('\nDisconnect means disconnected')
+await closeDisplay()
+const afterClose = ports.length
+await after(60 * 60_000)
+check('no retry after a deliberate disconnect', ports.length, afterClose)
+live().unplug()
+await after(60_000)
+check('nor when the cable is then pulled', ports.length, afterClose)
+
+console.log('\nNot plugged in yet when the till starts')
+let refused = ''
+await openDisplay('COM3', 1200).catch((e) => (refused = e.message))
+check('the caller is told', refused.includes('File not found'), true)
+plugged.add('COM3')
+await after(2_000)
+check('and it connects once it appears', isConnected(), true)
+await closeDisplay()
+
+console.log('\nNo display configured: no retries')
+globalThis.__settings = { display_port: '' }
+await openDisplay('COM9').catch(() => {})
+const unconfigured = ports.length
+await after(60 * 60_000)
+await after(60 * 60_000)
+check('nothing more was opened', ports.length, unconfigured)
+
+console.log('\nDisconnecting while an attempt is under way')
+globalThis.__settings = { display_port: 'COM3' }
+const half = openDisplay('COM3')
+await closeDisplay()
+await half
+await settle()
+check('leaves it closed', isConnected(), false)
+check('and the port free', ports.filter((p) => p.isOpen).length, 0)
 
 fs.rmSync(work, { recursive: true, force: true })
 

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { AlertTriangle, CircleCheck, Clock, RefreshCw } from 'lucide-react'
 import {
   Card,
@@ -8,6 +9,7 @@ import {
   CardTitle
 } from '@renderer/components/ui/card'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@renderer/components/ui/tabs'
+import { Alert, AlertDescription, AlertTitle } from '@renderer/components/ui/alert'
 import { Badge } from '@renderer/components/ui/badge'
 import { Button } from '@renderer/components/ui/button'
 import {
@@ -19,6 +21,7 @@ import {
 } from '@renderer/components/ui/empty'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { cn } from '@renderer/lib/utils'
+import { formatDisplayDate, formatDisplayDateTime } from '../../../../shared/dates'
 import type { LowStockAlert, ExpiryAlert } from '@renderer/types/analytics'
 
 interface AlertsPanelProps {
@@ -29,7 +32,13 @@ interface AlertsPanelProps {
    *  dashboard-wide Refresh, so they went stale the moment stock moved. */
   onRefresh?: () => void
   lastUpdated?: Date | null
+  /** Why the last refresh failed. The lists may be out of date, or never loaded. */
+  error?: string
 }
+
+/** Rows drawn at once. A new catalogue can have thousands below reorder level, and
+ *  drawing them all makes the screen crawl; the tab shows the full count. */
+const LOW_STOCK_PAGE = 100
 
 function AlertsSkeleton(): React.JSX.Element {
   return (
@@ -66,15 +75,20 @@ export function AlertsPanel({
   expiryAlerts,
   isLoading,
   onRefresh,
-  lastUpdated
+  lastUpdated,
+  error
 }: AlertsPanelProps): React.JSX.Element {
+  const [lowStockShown, setLowStockShown] = useState(LOW_STOCK_PAGE)
+  // Until one load has worked, an empty list does not mean "all clear".
+  const neverLoaded = !!error && !lastUpdated
+
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-lg font-semibold">Alerts</CardTitle>
         <CardDescription>
           Low stock and expiry notifications
-          {lastUpdated && ` · updated ${lastUpdated.toLocaleTimeString()}`}
+          {lastUpdated && ` · updated ${formatDisplayDateTime(lastUpdated)}`}
         </CardDescription>
         {onRefresh && (
           <CardAction>
@@ -86,22 +100,36 @@ export function AlertsPanel({
         )}
       </CardHeader>
       <CardContent>
+        {error && (
+          <Alert variant="destructive" className="mb-4 bg-destructive/10">
+            <AlertTriangle />
+            <AlertTitle className="text-base">Could not refresh the alerts</AlertTitle>
+            <AlertDescription>
+              <p>{error}</p>
+              <p>{neverLoaded ? 'Tap Refresh to try again.' : 'These are the last ones loaded.'}</p>
+            </AlertDescription>
+          </Alert>
+        )}
         <Tabs defaultValue="low-stock" className="gap-4">
           <TabsList className="grid w-full grid-cols-2">
-            <TabsTrigger value="low-stock">Low Stock ({lowStockAlerts.length})</TabsTrigger>
-            <TabsTrigger value="expiring">Expiring ({expiryAlerts.length})</TabsTrigger>
+            <TabsTrigger value="low-stock">
+              Low Stock{!neverLoaded && ` (${lowStockAlerts.length})`}
+            </TabsTrigger>
+            <TabsTrigger value="expiring">
+              Expiring{!neverLoaded && ` (${expiryAlerts.length})`}
+            </TabsTrigger>
           </TabsList>
 
           <TabsContent value="low-stock" className="flex flex-col gap-3">
             {isLoading ? (
               <AlertsSkeleton />
-            ) : lowStockAlerts.length === 0 ? (
+            ) : neverLoaded ? null : lowStockAlerts.length === 0 ? (
               <AllClear
                 title="No low stock alerts"
                 description="Every product is above its reorder level."
               />
             ) : (
-              lowStockAlerts.map((alert) => (
+              lowStockAlerts.slice(0, lowStockShown).map((alert) => (
                 <div
                   key={alert.product_id}
                   className="flex items-center gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-3 dark:bg-destructive/10"
@@ -124,12 +152,25 @@ export function AlertsPanel({
                 </div>
               ))
             )}
+            {!isLoading && lowStockAlerts.length > lowStockShown && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm text-muted-foreground tabular-nums">
+                  Showing the {lowStockShown} lowest of {lowStockAlerts.length}
+                </p>
+                <Button
+                  variant="outline"
+                  onClick={() => setLowStockShown((shown) => shown + LOW_STOCK_PAGE)}
+                >
+                  Show more
+                </Button>
+              </div>
+            )}
           </TabsContent>
 
           <TabsContent value="expiring" className="flex flex-col gap-3">
             {isLoading ? (
               <AlertsSkeleton />
-            ) : expiryAlerts.length === 0 ? (
+            ) : neverLoaded ? null : expiryAlerts.length === 0 ? (
               <AllClear
                 title="No expiring items"
                 description="No batches expire within the next 30 days."
@@ -167,7 +208,7 @@ export function AlertsPanel({
                       <p className="truncate text-base font-medium">{alert.product_name}</p>
                       <p className="text-sm text-muted-foreground tabular-nums">
                         Batch: {alert.batch_number || 'N/A'} | Qty: {alert.quantity} | Expires:{' '}
-                        {alert.expiry_date}
+                        {formatDisplayDate(alert.expiry_date)}
                       </p>
                     </div>
                     <Badge

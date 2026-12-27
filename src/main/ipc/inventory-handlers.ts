@@ -3,6 +3,7 @@ import { IPC_CHANNELS } from './channels'
 import { withPermission, actingUserId } from './middleware'
 import * as inventory from '../services/inventory'
 import { getBatchLedger } from '../services/sales'
+import { getDatabase } from '../services/database'
 import { logAudit } from '../services/audit'
 import { importProductRows } from '../services/inventory-import'
 
@@ -47,7 +48,6 @@ const PRODUCT_AUDIT_KEYS = [
   'sku',
   'cost_price',
   'unit_price',
-  'tax_rate',
   'reorder_level',
   'reorder_qty',
   'unit',
@@ -92,37 +92,54 @@ export function registerInventoryHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.PRODUCT_UPDATE, async (_event, { id, data }) => {
     return wrap(() =>
-      withPermission(_event, 'inventory:update', () => {
-        const before = inventory.getProductRow(id) as Record<string, unknown> | undefined
-        inventory.updateProduct(id, data)
-        const after = inventory.getProductRow(id) as Record<string, unknown> | undefined
-        const changes = auditDiff(before, after, PRODUCT_AUDIT_KEYS)
+      withPermission(_event, 'inventory:update', () =>
+        // One transaction: the product, the batches that follow its price and
+        // the audit entries land together or not at all.
+        getDatabase().transaction(() => {
+          const before = inventory.getProductRow(id) as Record<string, unknown> | undefined
+          const { followed, keptOwnPrice } = inventory.updateProduct(id, data)
+          const after = inventory.getProductRow(id) as Record<string, unknown> | undefined
+          const changes = auditDiff(before, after, PRODUCT_AUDIT_KEYS)
 
-        if (Object.keys(changes).length) {
-          logAudit({
-            userId: actingUserId(_event),
-            action: 'PRODUCT_UPDATED',
-            entityType: 'product',
-            entityId: id,
-            details: { name: after?.name, changes }
-          })
-        }
-        // A price move gets its own entry: PRICE_CHANGED is what a tax audit
-        // reads, and it should not have to sift every unrelated edit to find it.
-        if (changes.unit_price || changes.cost_price) {
-          logAudit({
-            userId: actingUserId(_event),
-            action: 'PRICE_CHANGED',
-            entityType: 'product',
-            entityId: id,
-            details: {
-              name: after?.name,
-              unit_price: changes.unit_price,
-              cost_price: changes.cost_price
-            }
-          })
-        }
-      })
+          if (Object.keys(changes).length) {
+            logAudit({
+              userId: actingUserId(_event),
+              action: 'PRODUCT_UPDATED',
+              entityType: 'product',
+              entityId: id,
+              details: { name: after?.name, changes }
+            })
+          }
+          for (const batch of followed) {
+            logAudit({
+              userId: actingUserId(_event),
+              action: 'STOCK_BATCH_UPDATED',
+              entityType: 'stock_batch',
+              entityId: batch.id,
+              details: {
+                followsProductPrice: true,
+                changes: { sellingPrice: { from: batch.from, to: null } }
+              }
+            })
+          }
+          // A price move gets its own entry: PRICE_CHANGED is what a tax audit
+          // reads, and it should not have to sift every unrelated edit to find it.
+          if (changes.unit_price || changes.cost_price) {
+            logAudit({
+              userId: actingUserId(_event),
+              action: 'PRICE_CHANGED',
+              entityType: 'product',
+              entityId: id,
+              details: {
+                name: after?.name,
+                unit_price: changes.unit_price,
+                cost_price: changes.cost_price
+              }
+            })
+          }
+          return { batchesKeepingPrice: keptOwnPrice }
+        })()
+      )
     )
   })
 
@@ -518,6 +535,7 @@ export function registerInventoryHandlers(): void {
           rows: outcome.totalRows,
           imported: outcome.imported,
           batches: outcome.batchesCreated,
+          skipped_existing: outcome.skippedCount,
           errors: outcome.errors.length + outcome.errorsTruncated
         }
       })

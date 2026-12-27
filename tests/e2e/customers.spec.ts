@@ -62,9 +62,9 @@ test.describe('customers', () => {
 
     // A fragment containing `%` must not match rows nobody typed.
     expect(await ipc(ctx.page, `window.electron.customers.list('Nim%ra')`)).toHaveLength(0)
-    // An all-wildcard term shows no more than the empty box already does.
-    const all = (await ipc(ctx.page, `window.electron.customers.list()`)) as unknown[]
-    expect(await ipc(ctx.page, `window.electron.customers.list('%')`)).toHaveLength(all.length)
+    // Taken literally: nobody has a % in their name, phone or email. (It used to
+    // be stripped, which listed everyone.)
+    expect(await ipc(ctx.page, `window.electron.customers.list('%')`)).toHaveLength(0)
   })
 
   test('erasing destroys personal details but keeps the sale record', async () => {

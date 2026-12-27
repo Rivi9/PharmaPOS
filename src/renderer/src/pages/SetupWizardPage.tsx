@@ -162,248 +162,250 @@ export function SetupWizardPage(): React.JSX.Element {
   const StepIcon = STEPS[currentStep - 1].icon
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-canvas p-6">
-      <Card className="w-full max-w-2xl gap-0 rounded-2xl py-0 text-base">
-        <CardHeader className="gap-6 border-b p-6 [.border-b]:pb-6">
-          <div className="flex items-center gap-4">
-            <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground shadow-xs">
-              <Cross className="size-7" />
-            </span>
-            <div className="min-w-0">
-              <CardTitle className="text-2xl font-semibold">Welcome to PharmaPOS</CardTitle>
-              <CardDescription className="gap-1 text-base">
-                Let&apos;s set up your pharmacy management system
-              </CardDescription>
-            </div>
-          </div>
-          <div className="flex items-center gap-4">
-            <div className="flex-1">
-              <StepIndicator current={currentStep} />
-            </div>
-            <span className="shrink-0 text-sm text-muted-foreground">
-              Step {currentStep} of {STEPS.length}
-            </span>
-          </div>
-        </CardHeader>
-
-        <CardContent className="flex flex-col gap-6 p-6">
-          <div className="flex items-center gap-3">
-            <span className="grid size-10 place-items-center rounded-lg bg-accent text-accent-foreground">
-              <StepIcon className="size-5" />
-            </span>
-            <h2 className="text-xl font-semibold">
-              {currentStep === 1
-                ? 'Business Information'
-                : currentStep === 2
-                  ? 'Create Admin Account'
-                  : 'Review & Complete'}
-            </h2>
-          </div>
-
-          {/* Step 1: Business Information */}
-          {currentStep === 1 && (
-            <FieldGroup className="gap-5">
-              <Field>
-                <FieldLabel htmlFor="businessName" className="gap-1 text-base">
-                  Business Name <Required />
-                </FieldLabel>
-                <Input
-                  id="businessName"
-                  value={formData.businessName}
-                  onChange={(e) => setFormData({ ...formData, businessName: e.target.value })}
-                  placeholder="My Pharmacy"
-                  autoFocus
-                  required
-                />
-              </Field>
-
-              <Field>
-                <FieldLabel htmlFor="businessAddress" className="gap-1 text-base">
-                  Address
-                </FieldLabel>
-                <Input
-                  id="businessAddress"
-                  value={formData.businessAddress}
-                  onChange={(e) => setFormData({ ...formData, businessAddress: e.target.value })}
-                  placeholder="123 Main Street, City"
-                />
-              </Field>
-
-              <div className="grid gap-5 sm:grid-cols-[1fr_12rem]">
-                <Field>
-                  <FieldLabel htmlFor="businessPhone" className="gap-1 text-base">
-                    Phone Number
-                  </FieldLabel>
-                  <Input
-                    id="businessPhone"
-                    type="tel"
-                    value={formData.businessPhone}
-                    onChange={(e) => setFormData({ ...formData, businessPhone: e.target.value })}
-                    placeholder="+1 234 567 8900"
-                  />
-                </Field>
-
-                <Field>
-                  <FieldLabel htmlFor="currency" className="gap-1 text-base">
-                    Currency Symbol
-                  </FieldLabel>
-                  <Input
-                    id="currency"
-                    value={formData.currency}
-                    onChange={(e) => setFormData({ ...formData, currency: e.target.value })}
-                    placeholder="Rs."
-                  />
-                </Field>
+    <div className="h-screen overflow-y-auto bg-canvas">
+      <div className="flex min-h-full items-center justify-center p-4">
+        <Card className="w-full max-w-2xl gap-0 rounded-2xl py-0 text-base">
+          <CardHeader className="gap-6 border-b p-6 [.border-b]:pb-6">
+            <div className="flex items-center gap-4">
+              <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground shadow-xs">
+                <Cross className="size-7" />
+              </span>
+              <div className="min-w-0">
+                <CardTitle className="text-2xl font-semibold">Welcome to PharmaPOS</CardTitle>
+                <CardDescription className="gap-1 text-base">
+                  Let&apos;s set up your pharmacy management system
+                </CardDescription>
               </div>
-            </FieldGroup>
-          )}
+            </div>
+            <div className="flex items-center gap-4">
+              <div className="flex-1">
+                <StepIndicator current={currentStep} />
+              </div>
+              <span className="shrink-0 text-sm text-muted-foreground">
+                Step {currentStep} of {STEPS.length}
+              </span>
+            </div>
+          </CardHeader>
 
-          {/* Step 2: Admin Account */}
-          {currentStep === 2 && (
-            <FieldGroup className="gap-5">
-              <Field>
-                <FieldLabel htmlFor="adminFullName" className="gap-1 text-base">
-                  Full Name <Required />
-                </FieldLabel>
-                <Input
-                  id="adminFullName"
-                  value={formData.adminFullName}
-                  onChange={(e) => setFormData({ ...formData, adminFullName: e.target.value })}
-                  placeholder="John Doe"
-                  autoFocus
-                  required
-                />
-              </Field>
+          <CardContent className="flex flex-col gap-6 p-6">
+            <div className="flex items-center gap-3">
+              <span className="grid size-10 place-items-center rounded-lg bg-accent text-accent-foreground">
+                <StepIcon className="size-5" />
+              </span>
+              <h2 className="text-xl font-semibold">
+                {currentStep === 1
+                  ? 'Business Information'
+                  : currentStep === 2
+                    ? 'Create Admin Account'
+                    : 'Review & Complete'}
+              </h2>
+            </div>
 
-              <Field>
-                <FieldLabel htmlFor="adminUsername" className="gap-1 text-base">
-                  Username <Required />
-                </FieldLabel>
-                <Input
-                  id="adminUsername"
-                  value={formData.adminUsername}
-                  onChange={(e) => setFormData({ ...formData, adminUsername: e.target.value })}
-                  placeholder="admin"
-                  autoComplete="off"
-                  required
-                />
-              </Field>
+            {/* Step 1: Business Information */}
+            {currentStep === 1 && (
+              <FieldGroup className="gap-5">
+                <Field>
+                  <FieldLabel htmlFor="businessName" className="gap-1 text-base">
+                    Business Name <Required />
+                  </FieldLabel>
+                  <Input
+                    id="businessName"
+                    value={formData.businessName}
+                    onChange={(e) => setFormData({ ...formData, businessName: e.target.value })}
+                    placeholder="My Pharmacy"
+                    autoFocus
+                    required
+                  />
+                </Field>
 
-              <Field data-invalid={passwordProblem ? true : undefined}>
-                <FieldLabel htmlFor="adminPassword" className="gap-1 text-base">
-                  Password <Required />
-                </FieldLabel>
-                <Input
-                  id="adminPassword"
-                  type="password"
-                  value={formData.adminPassword}
-                  onChange={(e) => setFormData({ ...formData, adminPassword: e.target.value })}
-                  placeholder="Enter a strong password"
-                  autoComplete="new-password"
-                  aria-invalid={passwordProblem ? true : undefined}
-                  aria-describedby="adminPassword-hint"
-                  required
-                />
-                {/* This line used to be copy only — nothing checked it, here or
+                <Field>
+                  <FieldLabel htmlFor="businessAddress" className="gap-1 text-base">
+                    Address
+                  </FieldLabel>
+                  <Input
+                    id="businessAddress"
+                    value={formData.businessAddress}
+                    onChange={(e) => setFormData({ ...formData, businessAddress: e.target.value })}
+                    placeholder="123 Main Street, City"
+                  />
+                </Field>
+
+                <div className="grid gap-5 sm:grid-cols-[1fr_12rem]">
+                  <Field>
+                    <FieldLabel htmlFor="businessPhone" className="gap-1 text-base">
+                      Phone Number
+                    </FieldLabel>
+                    <Input
+                      id="businessPhone"
+                      type="tel"
+                      value={formData.businessPhone}
+                      onChange={(e) => setFormData({ ...formData, businessPhone: e.target.value })}
+                      placeholder="+1 234 567 8900"
+                    />
+                  </Field>
+
+                  <Field>
+                    <FieldLabel htmlFor="currency" className="gap-1 text-base">
+                      Currency Symbol
+                    </FieldLabel>
+                    <Input
+                      id="currency"
+                      value={formData.currency}
+                      onChange={(e) => setFormData({ ...formData, currency: e.target.value })}
+                      placeholder="Rs."
+                    />
+                  </Field>
+                </div>
+              </FieldGroup>
+            )}
+
+            {/* Step 2: Admin Account */}
+            {currentStep === 2 && (
+              <FieldGroup className="gap-5">
+                <Field>
+                  <FieldLabel htmlFor="adminFullName" className="gap-1 text-base">
+                    Full Name <Required />
+                  </FieldLabel>
+                  <Input
+                    id="adminFullName"
+                    value={formData.adminFullName}
+                    onChange={(e) => setFormData({ ...formData, adminFullName: e.target.value })}
+                    placeholder="John Doe"
+                    autoFocus
+                    required
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="adminUsername" className="gap-1 text-base">
+                    Username <Required />
+                  </FieldLabel>
+                  <Input
+                    id="adminUsername"
+                    value={formData.adminUsername}
+                    onChange={(e) => setFormData({ ...formData, adminUsername: e.target.value })}
+                    placeholder="admin"
+                    autoComplete="off"
+                    required
+                  />
+                </Field>
+
+                <Field data-invalid={passwordProblem ? true : undefined}>
+                  <FieldLabel htmlFor="adminPassword" className="gap-1 text-base">
+                    Password <Required />
+                  </FieldLabel>
+                  <Input
+                    id="adminPassword"
+                    type="password"
+                    value={formData.adminPassword}
+                    onChange={(e) => setFormData({ ...formData, adminPassword: e.target.value })}
+                    placeholder="Enter a strong password"
+                    autoComplete="new-password"
+                    aria-invalid={passwordProblem ? true : undefined}
+                    aria-describedby="adminPassword-hint"
+                    required
+                  />
+                  {/* This line used to be copy only — nothing checked it, here or
                     in the main process. It now reflects the real rule. Exactly one
                     of the two is rendered, so the rule text appears once. */}
-                {passwordProblem ? (
-                  <FieldError id="adminPassword-hint" className="font-medium">
-                    {passwordProblem}
-                  </FieldError>
-                ) : (
-                  <FieldDescription id="adminPassword-hint">
-                    At least 8 characters, and not the same as the username
-                  </FieldDescription>
-                )}
-              </Field>
-            </FieldGroup>
-          )}
+                  {passwordProblem ? (
+                    <FieldError id="adminPassword-hint" className="font-medium">
+                      {passwordProblem}
+                    </FieldError>
+                  ) : (
+                    <FieldDescription id="adminPassword-hint">
+                      At least 8 characters, and not the same as the username
+                    </FieldDescription>
+                  )}
+                </Field>
+              </FieldGroup>
+            )}
 
-          {/* Step 3: Review & Complete */}
-          {currentStep === 3 && (
-            <div className="flex flex-col gap-4">
-              <dl className="divide-y rounded-xl border bg-muted/40">
-                <div className="flex flex-col gap-0.5 px-4 py-3">
-                  <dt className="text-sm text-muted-foreground">Business Name</dt>
-                  <dd className="font-medium">{formData.businessName}</dd>
-                </div>
-                {formData.businessAddress && (
+            {/* Step 3: Review & Complete */}
+            {currentStep === 3 && (
+              <div className="flex flex-col gap-4">
+                <dl className="divide-y rounded-xl border bg-muted/40">
                   <div className="flex flex-col gap-0.5 px-4 py-3">
-                    <dt className="text-sm text-muted-foreground">Address</dt>
-                    <dd className="font-medium">{formData.businessAddress}</dd>
+                    <dt className="text-sm text-muted-foreground">Business Name</dt>
+                    <dd className="font-medium">{formData.businessName}</dd>
                   </div>
-                )}
-                {formData.businessPhone && (
+                  {formData.businessAddress && (
+                    <div className="flex flex-col gap-0.5 px-4 py-3">
+                      <dt className="text-sm text-muted-foreground">Address</dt>
+                      <dd className="font-medium">{formData.businessAddress}</dd>
+                    </div>
+                  )}
+                  {formData.businessPhone && (
+                    <div className="flex flex-col gap-0.5 px-4 py-3">
+                      <dt className="text-sm text-muted-foreground">Phone Number</dt>
+                      <dd className="font-medium">{formData.businessPhone}</dd>
+                    </div>
+                  )}
                   <div className="flex flex-col gap-0.5 px-4 py-3">
-                    <dt className="text-sm text-muted-foreground">Phone Number</dt>
-                    <dd className="font-medium">{formData.businessPhone}</dd>
+                    <dt className="text-sm text-muted-foreground">Currency Symbol</dt>
+                    <dd className="font-medium">{formData.currency}</dd>
                   </div>
-                )}
-                <div className="flex flex-col gap-0.5 px-4 py-3">
-                  <dt className="text-sm text-muted-foreground">Currency Symbol</dt>
-                  <dd className="font-medium">{formData.currency}</dd>
-                </div>
-                <div className="flex flex-col gap-0.5 px-4 py-3">
-                  <dt className="text-sm text-muted-foreground">Admin User</dt>
-                  <dd className="font-medium">
-                    {formData.adminFullName}{' '}
-                    <span className="font-normal text-muted-foreground">
-                      (@{formData.adminUsername})
-                    </span>
-                  </dd>
-                </div>
-              </dl>
+                  <div className="flex flex-col gap-0.5 px-4 py-3">
+                    <dt className="text-sm text-muted-foreground">Admin User</dt>
+                    <dd className="font-medium">
+                      {formData.adminFullName}{' '}
+                      <span className="font-normal text-muted-foreground">
+                        (@{formData.adminUsername})
+                      </span>
+                    </dd>
+                  </div>
+                </dl>
 
-              <div className="flex items-start gap-3 rounded-xl bg-info-muted p-4 text-info">
-                <Info className="mt-0.5 size-5 shrink-0" />
-                <p>
-                  <strong>Ready to start!</strong> Click &quot;Complete Setup&quot; to initialize
-                  your pharmacy management system.
-                </p>
+                <div className="flex items-start gap-3 rounded-xl bg-info-muted p-4 text-info">
+                  <Info className="mt-0.5 size-5 shrink-0" />
+                  <p>
+                    <strong>Ready to start!</strong> Click &quot;Complete Setup&quot; to initialize
+                    your pharmacy management system.
+                  </p>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          {setupError && (
-            <Alert variant="destructive" className="gap-1 text-base">
-              <AlertCircle />
-              <AlertDescription>{setupError}</AlertDescription>
-            </Alert>
-          )}
-        </CardContent>
+            {setupError && (
+              <Alert variant="destructive" className="gap-1 text-base">
+                <AlertCircle />
+                <AlertDescription>{setupError}</AlertDescription>
+              </Alert>
+            )}
+          </CardContent>
 
-        {/* Navigation Buttons */}
-        <CardFooter className="gap-3 border-t bg-muted/30 p-6 [.border-t]:pt-6">
-          {currentStep > 1 && (
-            <Button variant="outline" size="lg" onClick={handleBack} disabled={isSubmitting}>
-              <ArrowLeft />
-              Back
-            </Button>
-          )}
-          {currentStep < 3 ? (
-            <Button
-              size="lg"
-              onClick={handleNext}
-              disabled={currentStep === 1 ? !formData.businessName : adminStepIncomplete}
-              className="ml-auto min-w-40"
-            >
-              Next
-              <ArrowRight />
-            </Button>
-          ) : (
-            <Button
-              size="lg"
-              onClick={handleComplete}
-              disabled={isSubmitting}
-              className="ml-auto min-w-48"
-            >
-              {isSubmitting ? <Spinner className="size-5" aria-hidden="true" /> : <Check />}
-              {isSubmitting ? 'Setting up…' : 'Complete Setup'}
-            </Button>
-          )}
-        </CardFooter>
-      </Card>
+          {/* Navigation Buttons */}
+          <CardFooter className="gap-3 border-t bg-muted/30 p-6 [.border-t]:pt-6">
+            {currentStep > 1 && (
+              <Button variant="outline" size="lg" onClick={handleBack} disabled={isSubmitting}>
+                <ArrowLeft />
+                Back
+              </Button>
+            )}
+            {currentStep < 3 ? (
+              <Button
+                size="lg"
+                onClick={handleNext}
+                disabled={currentStep === 1 ? !formData.businessName : adminStepIncomplete}
+                className="ml-auto min-w-40"
+              >
+                Next
+                <ArrowRight />
+              </Button>
+            ) : (
+              <Button
+                size="lg"
+                onClick={handleComplete}
+                disabled={isSubmitting}
+                className="ml-auto min-w-48"
+              >
+                {isSubmitting ? <Spinner className="size-5" aria-hidden="true" /> : <Check />}
+                {isSubmitting ? 'Setting up…' : 'Complete Setup'}
+              </Button>
+            )}
+          </CardFooter>
+        </Card>
+      </div>
     </div>
   )
 }

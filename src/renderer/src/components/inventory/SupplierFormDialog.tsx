@@ -62,7 +62,11 @@ export function SupplierFormDialog({
     }
   })
 
+  const [submitError, setSubmitError] = useState('')
+
+  // Reset on every open, so abandoned values and the old error do not come back.
   useEffect(() => {
+    if (!open) return
     if (supplier) {
       reset({
         name: supplier.name,
@@ -75,13 +79,22 @@ export function SupplierFormDialog({
       })
     } else {
       reset({
+        name: '',
+        contact_person: '',
+        phone: '',
+        email: '',
+        address: '',
         lead_time_days: 3,
         is_active: 1
       })
     }
-  }, [supplier, reset])
+  }, [open, supplier, reset])
 
-  const [submitError, setSubmitError] = useState('')
+  // The error belongs to this opening of the form; the next one starts clean.
+  const close = (): void => {
+    setSubmitError('')
+    onClose()
+  }
 
   const handleFormSubmit = async (data: SupplierFormData): Promise<void> => {
     setSubmitError('')
@@ -97,8 +110,11 @@ export function SupplierFormDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-2xl">
+    <Dialog open={open} onOpenChange={close}>
+      <DialogContent
+        className="flex max-h-[92vh] flex-col gap-0 p-0 sm:max-w-2xl"
+        keepOpenOnOutsideClick
+      >
         <DialogHeader className="border-b p-6 pr-16">
           <DialogTitle className="text-xl font-semibold">
             {supplier ? 'Edit Supplier' : 'Add New Supplier'}
@@ -184,7 +200,7 @@ export function SupplierFormDialog({
           </div>
 
           <DialogFooter className="border-t p-4 sm:justify-end">
-            <Button type="button" variant="outline" size="lg" onClick={onClose}>
+            <Button type="button" variant="outline" size="lg" onClick={close}>
               Cancel
             </Button>
             <Button type="submit" size="lg" className="min-w-44" disabled={isSubmitting}>

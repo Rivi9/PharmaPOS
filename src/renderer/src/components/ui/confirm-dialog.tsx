@@ -40,8 +40,10 @@ export function ConfirmDialog({ request, onSettle }: ConfirmDialogProps): React.
               {request?.cancelLabel ?? 'Cancel'}
             </AlertDialogCancel>
           )}
+          {/* With a question open, Radix focuses Cancel, so a stray Enter cannot
+              confirm a deletion. An acknowledgement has only this button. */}
           <AlertDialogAction
-            autoFocus
+            autoFocus={request?.acknowledge}
             size="lg"
             variant={request?.destructive ? 'destructive-solid' : 'default'}
             className="sm:min-w-36"

@@ -1,13 +1,13 @@
-import { ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { IPC_CHANNELS } from './channels'
 import { withPermission, actingUserId } from './middleware'
 import {
-  createBackup,
-  restoreBackup,
   listBackups,
   getBackupDir,
   assertInsideBackupDir
 } from '../services/backup/database-backup'
+import { restoreBackup } from '../services/backup/restore'
+import { copyBackupToFolder, describeRestoreFile } from '../services/backup/transfer'
 import {
   uploadBackupToDrive,
   listDriveBackups,
@@ -16,12 +16,13 @@ import {
   storeDriveToken
 } from '../services/backup/google-drive'
 import {
+  createRecordedBackup,
   startBackupScheduler,
   stopBackupScheduler,
   getBackupStatus,
   setBackupsEnabled
 } from '../services/backup/scheduler'
-import { getBackupRecoveryKey } from '../services/backup/recovery-key'
+import { revealRecoveryKey } from '../services/backup/recovery-key'
 import { logAudit } from '../services/audit'
 import path from 'path'
 import fs from 'fs'
@@ -35,14 +36,39 @@ function safeBackupFileName(fileName: string): string {
   return base
 }
 
+/**
+ * The file last picked in the "Restore from file" dialog. That dialog runs here,
+ * so this is the one path outside the backup folder the renderer may name.
+ */
+let chosenRestoreFile: string | null = null
+
+function restorablePath(candidate: string): string {
+  if (chosenRestoreFile !== null && candidate === chosenRestoreFile) {
+    return describeRestoreFile(candidate).path
+  }
+  return assertInsideBackupDir(candidate)
+}
+
+/** Show a native open dialog over the calling window; null when it is cancelled. */
+async function askForPath(
+  event: IpcMainInvokeEvent,
+  options: Electron.OpenDialogOptions
+): Promise<string | null> {
+  const window = BrowserWindow.fromWebContents(event.sender)
+  const result = window
+    ? await dialog.showOpenDialog(window, options)
+    : await dialog.showOpenDialog(options)
+  return result.canceled ? null : (result.filePaths[0] ?? null)
+}
+
 export function registerBackupHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.BACKUP_CREATE,
     async (_event, { password }: { password?: string }) => {
       return withPermission(_event, 'backup:create', async () => {
-        const backupPath = await createBackup(password)
+        const backupPath = await createRecordedBackup(password)
         logAudit({
-        userId: actingUserId(_event),
+          userId: actingUserId(_event),
           action: 'BACKUP_CREATED',
           entityType: 'backup',
           entityId: path.basename(backupPath),
@@ -55,15 +81,12 @@ export function registerBackupHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.BACKUP_RESTORE,
-    async (
-      _event,
-      { backupPath, password }: { backupPath: string; password?: string }
-    ) => {
+    async (_event, { backupPath, password }: { backupPath: string; password?: string }) => {
       return withPermission(_event, 'backup:restore', async () => {
-        const metadata = await restoreBackup(backupPath, password)
+        const metadata = await restoreBackup(restorablePath(backupPath), password)
         // Written after the swap, so it survives into the restored database.
         logAudit({
-        userId: actingUserId(_event),
+          userId: actingUserId(_event),
           action: 'BACKUP_RESTORED',
           entityType: 'backup',
           entityId: path.basename(backupPath),
@@ -91,6 +114,46 @@ export function registerBackupHandlers(): void {
     }
   )
 
+  // Every backup used to sit on the same disk as the database it protects.
+  ipcMain.handle(
+    IPC_CHANNELS.BACKUP_COPY_TO_FOLDER,
+    (_event, { backupPath }: { backupPath: string }) => {
+      return withPermission(_event, 'backup:create', async () => {
+        const safePath = assertInsideBackupDir(backupPath)
+        const folder = await askForPath(_event, {
+          title: 'Copy backup to a USB drive or folder',
+          buttonLabel: 'Copy here',
+          properties: ['openDirectory', 'createDirectory']
+        })
+        if (!folder) return null
+        const copy = copyBackupToFolder(safePath, folder)
+        logAudit({
+          userId: actingUserId(_event),
+          action: 'BACKUP_CREATED',
+          entityType: 'backup',
+          entityId: path.basename(safePath),
+          details: { action: 'copied', to: copy.path }
+        })
+        return copy
+      })
+    }
+  )
+
+  ipcMain.handle(IPC_CHANNELS.BACKUP_CHOOSE_RESTORE_FILE, (_event) => {
+    return withPermission(_event, 'backup:restore', async () => {
+      const file = await askForPath(_event, {
+        title: 'Choose a backup to restore',
+        buttonLabel: 'Choose',
+        filters: [{ name: 'PharmaPOS backups', extensions: ['encrypted', 'zip'] }],
+        properties: ['openFile']
+      })
+      if (!file) return null
+      const described = describeRestoreFile(file)
+      chosenRestoreFile = described.path
+      return described
+    })
+  })
+
   // Google Drive operations
   ipcMain.handle(
     IPC_CHANNELS.BACKUP_DRIVE_AUTH,
@@ -104,10 +167,7 @@ export function registerBackupHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.BACKUP_DRIVE_UPLOAD,
-    async (
-      _event,
-      { filePath, fileName }: { filePath: string; fileName: string }
-    ) => {
+    async (_event, { filePath, fileName }: { filePath: string; fileName: string }) => {
       return withPermission(_event, 'backup:create', () =>
         uploadBackupToDrive(assertInsideBackupDir(filePath), safeBackupFileName(fileName))
       )
@@ -120,10 +180,7 @@ export function registerBackupHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.BACKUP_DRIVE_DOWNLOAD,
-    async (
-      _event,
-      { fileId, fileName }: { fileId: string; fileName: string }
-    ) => {
+    async (_event, { fileId, fileName }: { fileId: string; fileName: string }) => {
       return withPermission(_event, 'backup:restore', async () => {
         const destPath = path.join(getBackupDir(), safeBackupFileName(fileName))
         await downloadBackupFromDrive(fileId, destPath)
@@ -146,7 +203,7 @@ export function registerBackupHandlers(): void {
   // machine is worthless once that machine dies, which is the case backups exist for.
   ipcMain.handle(IPC_CHANNELS.BACKUP_RECOVERY_KEY, (_event) => {
     return withPermission(_event, 'backup:restore', () => {
-      const key = getBackupRecoveryKey()
+      const revealed = revealRecoveryKey()
       logAudit({
         userId: actingUserId(_event),
         action: 'BACKUP_CREATED',
@@ -154,20 +211,17 @@ export function registerBackupHandlers(): void {
         entityId: 'recovery-key',
         details: { action: 'recovery key revealed' }
       })
-      return { key }
+      return revealed
     })
   })
 
   // Scheduler operations
-  ipcMain.handle(
-    IPC_CHANNELS.BACKUP_SCHEDULER_START,
-    (_event) => {
-      return withPermission(_event, 'backup:create', () => {
-        setBackupsEnabled(true)
-        return { success: true }
-      })
-    }
-  )
+  ipcMain.handle(IPC_CHANNELS.BACKUP_SCHEDULER_START, (_event) => {
+    return withPermission(_event, 'backup:create', () => {
+      setBackupsEnabled(true)
+      return { success: true }
+    })
+  })
 
   ipcMain.handle(IPC_CHANNELS.BACKUP_SCHEDULER_STOP, (_event) => {
     return withPermission(_event, 'backup:create', () => {
